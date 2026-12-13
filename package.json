@@ -1,0 +1,1 @@
+{"description":"Cinder Oath Tactics — a turn-based tactics game with named-modifier forecasts, momentum AP and three missions.","license":"MIT","name":"cinder-oath-tactics","private":true,"scripts":{"build":"node main.ts","test":"node tests/simulate.mjs"},"type":"module","version":"1.0.0"}

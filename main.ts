@@ -1,35 +1,39 @@
-// Saltwind Covenant hand-in (Node 22, standard library only).
-// Copies game/ and screenshots/ beside this file into /output and writes
-// /output/dossier.json with the vendored make.fun library, unchanged.
-// Local check:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-// Play locally: node serve.ts   then open the printed localhost address.
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
+// Cinder Oath Tactics — make.fun build entry (Node 22).
+// Copies game/ and screenshots/ into the output directory and writes
+// dossier.json through the vendored make.fun kit.
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+import { cpSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { buildDossier } from "./vendor/makefun-game.ts";
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+const here = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+
+mkdirSync(outputDir, { recursive: true });
+
+const gameSrc = join(here, "game");
+const gameDst = join(outputDir, "game");
+cpSync(gameSrc, gameDst, { recursive: true });
+console.log(`copied game/ -> ${gameDst}`);
+
+const shotsSrc = join(here, "screenshots");
+const shotsDst = join(outputDir, "screenshots");
+if (existsSync(shotsSrc)) {
+  cpSync(shotsSrc, shotsDst, { recursive: true });
+  console.log(`copied screenshots/ -> ${shotsDst}`);
+} else {
+  mkdirSync(shotsDst, { recursive: true });
+  console.log("no screenshots/ yet; created empty output folder");
 }
 
-const caps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
-  game_max_files: 993,
-  game_max_bytes: 50331648,
+const dossier = buildDossier(outputDir, {
+  text_max_bytes: 4 * 1024 * 1024,
+  screenshots: { max: 8, max_bytes: 256 * 1024 },
+  game_max_files: 128,
+  game_max_bytes: 16 * 1024 * 1024,
   game_path_max_bytes: 1000,
-};
-
-try {
-  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log('dossier.json written to', out);
-} catch (err) {
-  console.error('main.ts: no dossier.json written:', err instanceof Error ? err.message : err);
-  process.exitCode = 1;
-}
+});
+const dossierPath = join(outputDir, "dossier.json");
+writeFileSync(dossierPath, dossier);
+console.log(`wrote ${dossierPath} (${dossier.byteLength} bytes)`);

@@ -1,203 +1,193 @@
-// Saltwind Covenant — class roster, terrain table and the three campaign maps.
-// Every name, class and map here is original to this game.
+// Cinder Oath Tactics — static design data.
+// Every number that shapes a battle lives here so the engine, the AI,
+// the renderer and the simulation tests all read the same truth.
 
-export const COLS = 12;
-export const ROWS = 9;
+export const BOARD_W = 12;
+export const BOARD_H = 9;
 
-// Terrain codes used in the map strings below.
-// cost: movement points to enter. cover: hit-chance penalty for shots at a unit standing here.
-// blocks: stops line of sight. passable: a unit may stand here.
 export const TERRAIN = {
-  '.': { name: 'Salt flat', cost: 1, cover: 0, blocks: false, passable: true },
-  ',': { name: 'Dune grass', cost: 1, cover: 10, blocks: false, passable: true },
-  f: { name: 'Pine copse', cost: 2, cover: 25, blocks: false, passable: true },
-  h: { name: 'Basalt rise', cost: 2, cover: 10, blocks: false, passable: true, high: true },
-  w: { name: 'Tide channel', cost: 99, cover: 0, blocks: false, passable: false },
-  r: { name: 'Broken ruin', cost: 99, cover: 0, blocks: true, passable: false },
-  b: { name: 'Plank bridge', cost: 1, cover: 0, blocks: false, passable: true },
-  s: { name: 'Shrine stones', cost: 2, cover: 30, blocks: false, passable: true },
+  ".": { id: "plain", name: "Open ground", moveCost: 1, passable: true, blocksLos: false, cover: 0, high: false },
+  f: { id: "forest", name: "Forest cover", moveCost: 1, passable: true, blocksLos: false, cover: 25, high: false },
+  "^": { id: "hill", name: "High ground", moveCost: 2, passable: true, blocksLos: false, cover: 0, high: true },
+  "#": { id: "rock", name: "Rock spire", moveCost: Infinity, passable: false, blocksLos: true, cover: 0, high: false },
+  "~": { id: "river", name: "River", moveCost: Infinity, passable: false, blocksLos: false, cover: 0, high: false },
 };
 
-// move: movement points per move action. range: [min, max] attack distance (Manhattan).
-// dmg: base damage before armour. acc: base hit chance %. speed: initiative order.
-export const CLASSES = {
-  bladewarden: {
-    title: 'Bladewarden', hp: 38, move: 4, range: [1, 1], dmg: 10, acc: 88, armour: 3, speed: 5,
-    blurb: 'Armoured anchor. Shoves enemies out of cover and guards the line.',
-    abilities: ['shieldBash', 'guard'],
-  },
-  longbow: {
-    title: 'Longbow', hp: 25, move: 4, range: [2, 4], dmg: 9, acc: 82, armour: 0, speed: 7,
-    blurb: 'Long reach, dead zone up close. Marks targets for the whole squad.',
-    abilities: ['volley', 'mark'],
-  },
-  stormcaller: {
-    title: 'Stormcaller', hp: 24, move: 4, range: [1, 3], dmg: 8, acc: 84, armour: 0, speed: 6,
-    blurb: 'Lightning that arcs between clustered foes. Fragile, decisive.',
-    abilities: ['chain', 'gale'],
+export const HERO_CLASSES = {
+  knight: {
+    id: "knight", name: "Knight", heroName: "Ser Branna", glyph: "K",
+    color: "#d9481f", hp: 38, damage: 12, move: 4, speed: 7,
+    rangeMin: 1, rangeMax: 1, weapon: "Oathblade",
+    ability: { id: "cleave", name: "Cleave", key: "2", cooldown: 2,
+      text: "Hit every adjacent enemy for 75% damage." },
+    blurb: "Melee anchor. Cleave punishes enemies that bunch up.",
   },
   medic: {
-    title: 'Field Medic', hp: 27, move: 5, range: [1, 2], dmg: 5, acc: 80, armour: 1, speed: 8,
-    blurb: 'Fast hands. Mends wounds, clears venom, raises a salt ward.',
-    abilities: ['mend', 'ward'],
+    id: "medic", name: "Medic", heroName: "Wren", glyph: "+",
+    color: "#0e7c5b", hp: 30, damage: 8, move: 4, speed: 9,
+    rangeMin: 1, rangeMax: 3, weapon: "Sun Lance",
+    ability: { id: "mend", name: "Mend", key: "2", cooldown: 2,
+      text: "Heal an ally within 3 for 14; cleanse status." },
+    blurb: "Healer with a ranged lance. Mend also cleanses status.",
   },
-  skirmisher: {
-    title: 'Skirmisher', hp: 29, move: 6, range: [1, 1], dmg: 8, acc: 90, armour: 1, speed: 10,
-    blurb: 'First to move, hard to pin. Venom and a flank bonus reward nerve.',
-    abilities: ['dash', 'venom'],
+  archer: {
+    id: "archer", name: "Archer", heroName: "Tamsin", glyph: "A",
+    color: "#7a4fd0", hp: 28, damage: 11, move: 4, speed: 10,
+    rangeMin: 2, rangeMax: 4, weapon: "Longbow",
+    ability: { id: "piercing", name: "Piercing Shot", key: "2", cooldown: 2,
+      text: "Range 2-4; ignores cover, marks target." },
+    blurb: "Long range 2-4. Cannot shoot adjacent enemies.",
   },
+  mage: {
+    id: "mage", name: "Mage", heroName: "Ivo", glyph: "M",
+    color: "#1756c9", hp: 27, damage: 10, move: 3, speed: 6,
+    rangeMin: 1, rangeMax: 3, weapon: "Ember Bolt",
+    ability: { id: "chain", name: "Chain Lightning", key: "2", cooldown: 3,
+      text: "Zap range 3; arcs to nearest enemy within 2 (60%)." },
+    blurb: "Chain lightning melts clustered raiders and crystals.",
+  },
+  tank: {
+    id: "tank", name: "Tank", heroName: "Boro", glyph: "T",
+    color: "#8a5a12", hp: 50, damage: 9, move: 3, speed: 5,
+    rangeMin: 1, rangeMax: 1, weapon: "Tower Maul",
+    ability: { id: "bulwark", name: "Bulwark", key: "2", cooldown: 3,
+      text: "+12 shield, adjacent allies +8, taunt." },
+    blurb: "Slow wall of hit points. Bulwark shields the line.",
+  },
+};
+
+export const ENEMY_TYPES = {
   raider: {
-    title: 'Tide Raider', hp: 18, move: 5, range: [1, 1], dmg: 6, acc: 78, armour: 1, speed: 7,
-    blurb: 'Fast raider with a hooked blade.', abilities: ['venom'],
+    id: "raider", name: "Raider", glyph: "r", color: "#5b2333",
+    hp: 16, damage: 6, move: 4, speed: 8, rangeMin: 1, rangeMax: 1,
+    weapon: "Rusty axe", blurb: "Fast melee skirmisher.",
   },
   crossbow: {
-    title: 'Reef Crossbow', hp: 15, move: 4, range: [2, 4], dmg: 6, acc: 76, armour: 0, speed: 6,
-    blurb: 'Patient shooter who loves high ground.', abilities: ['mark'],
+    id: "crossbow", name: "Crossbow", glyph: "x", color: "#6d3b8a",
+    hp: 14, damage: 7, move: 3, speed: 7, rangeMin: 2, rangeMax: 4,
+    weapon: "Crossbow", blurb: "Shoots from range 2-4; helpless adjacent.",
   },
   brute: {
-    title: 'Hull Brute', hp: 32, move: 3, range: [1, 1], dmg: 9, acc: 74, armour: 3, speed: 3,
-    blurb: 'A walking bulkhead. Slamming shove included.', abilities: ['shieldBash'],
+    id: "brute", name: "Brute", glyph: "B", color: "#7a2d12",
+    hp: 30, damage: 9, move: 3, speed: 4, rangeMin: 1, rangeMax: 1,
+    weapon: "Tree trunk", blurb: "Huge hits can stun (35% on hit).",
   },
   hexer: {
-    title: 'Gloam Hexer', hp: 16, move: 4, range: [1, 3], dmg: 5, acc: 80, armour: 0, speed: 6,
-    blurb: 'Curses and venom from the back rank.', abilities: ['hex', 'venom'],
+    id: "hexer", name: "Hexer", glyph: "h", color: "#0f5e63",
+    hp: 15, damage: 5, move: 3, speed: 8, rangeMin: 1, rangeMax: 3,
+    weapon: "Hex bolt", blurb: "Poisons on hit: 3 damage at activation start.",
   },
-  captain: {
-    title: 'Captain Vess', hp: 28, move: 5, range: [1, 2], dmg: 8, acc: 82, armour: 2, speed: 8,
-    blurb: 'Raider captain. Rallies her crew; cut her down to break them.', abilities: ['rally', 'shieldBash'],
+  boss: {
+    id: "boss", name: "Warlord Vex", glyph: "V", color: "#a1122a",
+    hp: 50, damage: 10, move: 3, speed: 6, rangeMin: 1, rangeMax: 1,
+    weapon: "Cinder greatsword",
+    blurb: "Slams every adjacent hero when two or more crowd him.",
   },
   crystal: {
-    title: 'Ward Crystal', hp: 14, move: 0, range: [0, 0], dmg: 0, acc: 0, armour: 1, speed: 0,
-    blurb: 'Shatter both crystals to drop the ward.', abilities: [],
+    id: "crystal", name: "Ward Crystal", glyph: "◆", color: "#c2187a",
+    hp: 26, damage: 0, move: 0, speed: 0, rangeMin: 0, rangeMax: 0,
+    weapon: "—", blurb: "Immobile objective. Destroy both, then rout.",
   },
 };
 
-export const ABILITIES = {
-  shieldBash: { name: 'Shield Bash', key: '1', cooldown: 2, target: 'enemy', range: [1, 1],
-    text: '5 dmg, shove 1 tile, 55% stun.' },
-  guard: { name: 'Guard + Overwatch', key: '2', cooldown: 2, target: 'self', range: [0, 0],
-    text: '+6 ward; strike first enemy that moves in range.' },
-  volley: { name: 'Piercing Volley', key: '1', cooldown: 3, target: 'enemy', range: [2, 4],
-    text: '6 dmg to target and neighbours. Never misses.' },
-  mark: { name: 'Mark', key: '2', cooldown: 2, target: 'enemy', range: [1, 5],
-    text: '+20% to be hit, +2 dmg taken, 2 rounds.' },
-  chain: { name: 'Chain Lightning', key: '1', cooldown: 3, target: 'enemy', range: [1, 3],
-    text: '7 dmg, arcs to 2 foes nearby (5, then 3).' },
-  gale: { name: 'Gale Push', key: '2', cooldown: 2, target: 'enemy', range: [1, 3],
-    text: '3 dmg, blast target 2 tiles away.' },
-  mend: { name: 'Mend', key: '1', cooldown: 1, target: 'ally', range: [0, 3],
-    text: 'Restore 13 HP to an ally (or yourself) within 3 tiles.' },
-  ward: { name: 'Salt Ward', key: '2', cooldown: 3, target: 'ally', range: [0, 3],
-    text: 'Cleanse venom/stun, +8 ward shield.' },
-  dash: { name: 'Dash', key: '1', cooldown: 2, target: 'self', range: [0, 0],
-    text: 'Gain a free move action this activation.' },
-  venom: { name: 'Venom Strike', key: '2', cooldown: 2, target: 'enemy', range: [1, 1],
-    text: '4 dmg + venom (3 dmg x2 activations).' },
-  hex: { name: 'Hex', key: '1', cooldown: 2, target: 'enemy', range: [1, 3],
-    text: '+20% to be hit, +2 dmg taken, 2 rounds.' },
-  rally: { name: 'Rally', key: '1', cooldown: 3, target: 'self', range: [0, 0],
-    text: 'All raiders gain +2 dmg and a 4-point ward shield.' },
+export const STATUS_INFO = {
+  poison: { name: "Poison", short: "PSN", color: "#2e9e44",
+    text: "Takes 3 damage when its activation starts." },
+  stun: { name: "Stun", short: "STN", color: "#d9a400",
+    text: "Skips its next activation." },
+  shield: { name: "Shield", short: "SHD", color: "#2f7fd0",
+    text: "Absorbs damage before hit points." },
+  mark: { name: "Marked", short: "MRK", color: "#c2187a",
+    text: "Attackers gain +15% hit chance against it." },
+  taunt: { name: "Taunting", short: "TNT", color: "#8a5a12",
+    text: "Enemies prefer to attack this unit." },
 };
 
-// Squad deployment order; names are the five covenant members.
-export const SQUAD = [
-  { cls: 'skirmisher', name: 'Pell' },
-  { cls: 'medic', name: 'Sister Wren' },
-  { cls: 'longbow', name: 'Tomas' },
-  { cls: 'stormcaller', name: 'Ilya' },
-  { cls: 'bladewarden', name: 'Mara' },
+export const UPGRADES = [
+  { id: "vigor", name: "Vigor Oath", text: "Every hero +6 max HP and heal 12." },
+  { id: "edge", name: "Keen Edge", text: "Every hero +2 weapon damage." },
+  { id: "stride", name: "Swift Stride", text: "Every hero +1 movement." },
+  { id: "focus", name: "Hawk Focus", text: "Every hero +8% hit chance." },
 ];
 
 export const MISSIONS = [
   {
-    name: 'Mission 1 — The Salt Road Ambush',
-    objective: 'Rout the raiders holding the salt road.',
-    brief: 'Raiders have seized the causeway toll. Take the pines for cover, '
-      + 'mark their crossbow, and do not let the brute reach Sister Wren. '
-      + 'A killing blow grants momentum: +1 AP, once per activation.',
+    id: "ford", name: "Mission 1 — The Broken Ford",
+    objectiveType: "rout",
+    objective: "Rout the raiding party: defeat every enemy.",
+    brief: "Raiders hold the ford. Use forest cover (-25% to be hit) " +
+      "and the hill (+10% to hit). A killing blow grants Momentum: +1 AP, once per activation.",
     map: [
-      '....ff....h.',
-      '..f....rr...',
-      '....,,......',
-      '.h..,ww....f',
-      '....,wwb....',
-      '..f.,ww...h.',
-      '....,,..rr..',
-      '.s....f.....',
-      '....h....ff.',
+      "....f...#...",
+      "..f....f....",
+      ".....~~..f..",
+      ".^...~~.....",
+      ".....~~..#..",
+      "..f..~~.....",
+      ".....~~..f..",
+      ".#...~~.....",
+      "....f....^..",
     ],
-    deploy: [[1, 4], [1, 6], [0, 3], [0, 5], [2, 4]],
+    heroSpawns: [[1, 1], [0, 3], [1, 5], [0, 6], [2, 4]],
     enemies: [
-      { cls: 'raider', name: 'Raider', x: 8, y: 3 },
-      { cls: 'raider', name: 'Raider', x: 9, y: 5 },
-      { cls: 'crossbow', name: 'Crossbow', x: 10, y: 2 },
-      { cls: 'brute', name: 'Brute', x: 8, y: 6 },
-      { cls: 'hexer', name: 'Hexer', x: 10, y: 6 },
+      ["raider", 8, 1], ["raider", 9, 4], ["raider", 7, 6],
+      ["crossbow", 10, 2], ["crossbow", 10, 6], ["hexer", 9, 7],
     ],
-    win: 'rout',
   },
   {
-    name: 'Mission 2 — Captain Vess at the Shrine',
-    objective: 'Defeat Captain Vess — her crew will break without her.',
-    brief: 'Vess holds the shrine stones with a full crew. Her rally makes them '
-      + 'hit harder, so focus her down or shove her out of cover first.',
+    id: "warlord", name: "Mission 2 — Warlord Vex",
+    objectiveType: "boss",
+    objective: "Defeat Warlord Vex. His warband flees when he falls.",
+    brief: "Vex slams every adjacent hero if two or more crowd him. " +
+      "Mark him with a Piercing Shot, chain his guards, and keep the medic in range.",
     map: [
-      '..f....h..f.',
-      '....rr......',
-      '.h....ss..h.',
-      '....f.ss....',
-      '..,,....,,..',
-      '.f..ww....f.',
-      '....wwb..r..',
-      '..h.ww......',
-      '....f....h..',
+      "..f....#....",
+      ".....f......",
+      ".#....^^..f.",
+      "....f.^^....",
+      "..f.........",
+      "......#..f..",
+      ".^....f.....",
+      "....#.......",
+      "..f.....f...",
     ],
-    deploy: [[1, 4], [1, 6], [0, 3], [0, 5], [2, 4]],
+    heroSpawns: [[1, 2], [0, 4], [1, 6], [0, 7], [2, 4]],
     enemies: [
-      { cls: 'captain', name: 'Captain Vess', x: 9, y: 3 },
-      { cls: 'raider', name: 'Raider', x: 8, y: 2 },
-      { cls: 'raider', name: 'Raider', x: 8, y: 5 },
-      { cls: 'crossbow', name: 'Crossbow', x: 11, y: 1 },
-      { cls: 'crossbow', name: 'Crossbow', x: 11, y: 6 },
-      { cls: 'brute', name: 'Brute', x: 7, y: 4 },
-      { cls: 'hexer', name: 'Hexer', x: 10, y: 4 },
+      ["boss", 9, 4], ["brute", 8, 2], ["raider", 8, 6],
+      ["raider", 7, 4], ["crossbow", 10, 1], ["hexer", 10, 7],
     ],
-    win: 'captain',
   },
   {
-    name: 'Mission 3 — Shatter the Ward',
-    objective: 'Shatter both ward crystals, then rout what remains.',
-    brief: 'A gloam ward shields the raider camp. Crystals cannot move but soak '
-      + 'hits — chain lightning and volleys crack them fast.',
+    id: "crystals", name: "Mission 3 — The Ward Crystals",
+    objectiveType: "crystals",
+    objective: "Destroy both Ward Crystals, then rout the remaining warband.",
+    brief: "The crystals anchor Vex's ward. They cannot move or fight, " +
+      "but his veterans will defend them to the last.",
     map: [
-      '.h..f....f..',
-      '....rr..h...',
-      '..f.....,...',
-      '.....ww...s.',
-      '.s...wwb....',
-      '.....ww...s.',
-      '..h.....,.f.',
-      '....rr......',
-      '.f....h...f.',
+      "....#...f...",
+      ".f......#...",
+      ".....f......",
+      "..#.....^...",
+      "....~~......",
+      ".^..~~...f..",
+      "....~~..#...",
+      "..f.........",
+      ".....f...#..",
     ],
-    deploy: [[1, 4], [1, 6], [0, 3], [0, 5], [2, 4]],
+    heroSpawns: [[1, 1], [0, 4], [1, 6], [0, 7], [2, 4]],
     enemies: [
-      { cls: 'crystal', name: 'Ward Crystal', x: 10, y: 3 },
-      { cls: 'crystal', name: 'Ward Crystal', x: 10, y: 5 },
-      { cls: 'captain', name: 'Captain Vess', x: 9, y: 4 },
-      { cls: 'brute', name: 'Brute', x: 7, y: 4 },
-      { cls: 'raider', name: 'Raider', x: 8, y: 2 },
-      { cls: 'raider', name: 'Raider', x: 8, y: 6 },
-      { cls: 'hexer', name: 'Hexer', x: 11, y: 4 },
-      { cls: 'crossbow', name: 'Crossbow', x: 11, y: 1 },
+      ["crystal", 10, 1], ["crystal", 10, 7],
+      ["brute", 8, 4], ["raider", 7, 2], ["raider", 7, 6],
+      ["crossbow", 9, 4], ["hexer", 8, 7],
     ],
-    win: 'crystals',
   },
 ];
 
-export const UPGRADES = [
-  { id: 'vitality', name: 'Salt-cured rations', text: 'Whole squad +5 max HP and heal 5.' },
-  { id: 'edge', name: 'Whetstone rite', text: 'Whole squad +1 damage on every attack.' },
-  { id: 'boots', name: 'Tide-runner boots', text: 'Whole squad +1 movement.' },
-  { id: 'focus', name: 'Gull-eye focus', text: 'Whole squad +6% hit chance.' },
+export const RULES_TEXT = [
+  "2 AP per activation: move, attack, or ability each cost 1 AP.",
+  "Initiative is by speed; the NOW / NEXT rail shows the order.",
+  "Forest cover: -25% hit chance. High ground: +10%. Marked: +15%.",
+  "Rock spires block line of sight. Rivers and rocks are impassable.",
+  "Killing blow = Momentum: +1 AP, once per activation.",
+  "Forecasts always name every modifier before you commit.",
 ];

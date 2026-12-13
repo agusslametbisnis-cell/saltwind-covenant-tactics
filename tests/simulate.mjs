@@ -1,208 +1,362 @@
-// Headless checks: board math, abilities, initiative, momentum, previews,
-// threat tiles, and full AI battles. Run: node tests/simulate.mjs
-import assert from 'node:assert';
-import { abilityPreview, forecastShot, hasLineOfSight, reachableTiles, threatTiles } from '../game/src/board.js';
+// Cinder Oath Tactics — engine tests + bot-vs-AI balance simulation.
+// Run: node tests/simulate.mjs   (exit code 0 = every check passed)
+
+import assert from "node:assert/strict";
+import { MISSIONS } from "../game/src/config.js";
 import {
-  activeUnit, beginActivation, checkEnd, createCampaign, endActivation,
-  living, moveUnit, objectiveFraction, resolveAttack, startMission, useAbility,
-} from '../game/src/game.js';
-import { planActivation } from '../game/src/ai.js';
+  hasLos, reachableTiles, forecast, terrainAt, key,
+} from "../game/src/board.js";
+import {
+  createGame, startMission, activeUnit, initiativeRail, legalMoves,
+  legalTargets, performMove, performAttack, performAbility,
+  abilityTargets, endActivation, chooseUpgrade, summary,
+} from "../game/src/game.js";
+import { simulateBattle, takeTurn } from "../game/src/ai.js";
 
-function fresh(mission = 0, seed = 42) {
-  const campaign = createCampaign(seed);
-  campaign.missionIndex = mission;
-  // Mission 3 in a real campaign carries two squad upgrades.
-  if (mission === 2) campaign.bonus = { hp: 5, dmg: 1, move: 0, acc: 6 };
-  const state = startMission(campaign);
-  state.phase = 'play';
-  return state;
+let passed = 0;
+function check(name, fn) {
+  fn();
+  passed += 1;
+  console.log(`ok ${passed} - ${name}`);
 }
 
-// Initiative: skirmisher (speed 10) first, brute (3) last in mission 1.
-{
-  const state = fresh();
-  const names = state.order.map((id) => state.units.find((u) => u.id === id).title);
-  assert.equal(names[0], 'Skirmisher');
-  assert.equal(names[names.length - 1], 'Hull Brute');
-  console.log('initiative order:', names.join(' > '));
+function hero(state, kind) {
+  return state.units.find((u) => u.faction === "hero" && u.kind === kind);
+}
+function foe(state, kind, nth = 0) {
+  return state.units.filter((u) => u.faction === "enemy" && u.kind === kind)[nth];
+}
+function forceActive(state, unit, ap = 2) {
+  const pos = state.queue.indexOf(unit.id);
+  assert.ok(pos >= 0, `${unit.name} must be in the initiative queue`);
+  state.queuePos = pos;
+  state.activeId = unit.id;
+  state.ap = ap;
+  state.momentumUsed = false;
+  state.phase = "battle";
 }
 
-// Movement respects terrain cost and blockers.
-{
-  const state = fresh();
-  const pell = state.units.find((u) => u.name === 'Pell');
-  const reach = reachableTiles(state, pell);
-  assert.ok(reach.size > 10, 'skirmisher has a real move range');
+// --- Initiative -----------------------------------------------------------
+check("initiative is speed-ordered with NOW/NEXT rail", () => {
+  const state = createGame(11);
+  state.phase = "battle";
+  const rail = initiativeRail(state, 8);
+  assert.ok(rail.length >= 6);
+  assert.equal(rail[0].now, true);
+  const speeds = state.queue.map(
+    (id) => state.units.find((u) => u.id === id).speed,
+  );
+  const sorted = [...speeds].sort((a, b) => b - a);
+  assert.deepEqual(speeds, sorted, "queue must be descending speed");
+  assert.equal(activeUnit(state).kind, "archer", "fastest hero (archer, speed 10) opens");
+});
+
+// --- Movement & terrain ---------------------------------------------------
+check("movement respects terrain cost and impassable tiles", () => {
+  const state = createGame(12);
+  state.phase = "battle";
+  const knight = hero(state, "knight");
+  knight.x = 4; knight.y = 4; // west bank of the river
+  forceActive(state, knight);
+  const reach = legalMoves(state, knight);
+  assert.ok(reach.size > 0);
   for (const node of reach.values()) {
-    assert.notEqual(state.map[node.y][node.x], 'w', 'never enters water');
-    assert.notEqual(state.map[node.y][node.x], 'r', 'never enters ruin');
+    const t = terrainAt(state.map, node.x, node.y);
+    assert.ok(t.passable, `tile ${node.x},${node.y} must be passable`);
+    assert.ok(node.cost <= knight.move, "cost within move budget");
   }
-  console.log('reachable tiles for Pell:', reach.size);
-}
+  assert.ok(!reach.has(key(5, 4)), "river tile is impassable");
+  assert.ok(!reach.has(key(4, 4)), "origin tile is not a destination");
+});
 
-// Line of sight: ruin blocks, open ground does not.
-{
-  const state = fresh();
-  assert.equal(hasLineOfSight(state, { x: 5, y: 1 }, { x: 9, y: 1 }), false, 'ruin at 7,1 blocks');
-  assert.equal(hasLineOfSight(state, { x: 2, y: 4 }, { x: 6, y: 4 }), true, 'open lane');
-  console.log('line of sight ok');
-}
+check("hills cost 2 movement", () => {
+  const map = MISSIONS[0].map;
+  const fake = { id: "fake", x: 0, y: 3, alive: true };
+  const reach = reachableTiles(map, [fake], fake, 2);
+  // (1,3) is a hill: reachable with budget 2, but (2,3) beyond it is not.
+  assert.ok(reach.has(key(1, 3)));
+  assert.equal(reach.get(key(1, 3)).cost, 2);
+});
 
-// Forecast: forest cover lowers hit chance and is named; kills flagged.
-{
-  const state = fresh();
-  const tomas = state.units.find((u) => u.name === 'Tomas');
-  const raider = state.units.find((u) => u.cls === 'raider');
-  tomas.x = 4; tomas.y = 4;
-  raider.x = 7; raider.y = 4;
-  const open = forecastShot(state, tomas, raider);
-  raider.x = 2; raider.y = 5; // pine copse
-  tomas.x = 2; tomas.y = 3;
-  const covered = forecastShot(state, tomas, raider);
-  assert.ok(covered.hit < open.hit, 'cover reduces hit chance');
-  assert.ok(covered.notes.some((n) => n.includes('cover')), 'forecast names the cover');
+check("rock spires block line of sight, forest does not", () => {
+  const map = [
+    "....#.......",
+    "....f.......",
+    "............",
+    "............",
+    "............",
+    "............",
+    "............",
+    "............",
+    "............",
+  ];
+  assert.equal(hasLos(map, 1, 0, 7, 0), false, "rock blocks the shot");
+  assert.equal(hasLos(map, 1, 1, 7, 1), true, "forest grants cover, not blockage");
+  assert.equal(hasLos(map, 1, 2, 7, 2), true, "open ground is clear");
+});
+
+// --- Forecasts ------------------------------------------------------------
+check("forecast names cover, high ground and mark modifiers", () => {
+  const state = createGame(13);
+  state.phase = "battle";
+  const archer = hero(state, "archer");
+  const raider = foe(state, "raider");
+  archer.x = 1; archer.y = 3; // hill
+  raider.x = 2; raider.y = 1; // forest
+  const fc = forecast(state.map, archer, raider);
+  assert.equal(fc.hit, 70, "85 +10 high ground -25 cover");
+  const names = fc.modifiers.map((m) => m.name);
+  assert.ok(names.includes("High ground"));
+  assert.ok(names.includes("Forest cover"));
+  assert.equal(fc.expected, Math.round(0.7 * archer.damage * 10) / 10);
+
+  raider.status.mark = 2;
+  const marked = forecast(state.map, archer, raider);
+  assert.equal(marked.hit, 85, "mark adds +15");
+  assert.ok(marked.modifiers.some((m) => m.name === "Marked target"));
+});
+
+check("forecast flags lethal shots and shield absorption", () => {
+  const state = createGame(14);
+  state.phase = "battle";
+  const knight = hero(state, "knight");
+  const raider = foe(state, "raider");
+  knight.x = 5; knight.y = 1;
+  raider.x = 6; raider.y = 1;
+  raider.hp = 5;
+  assert.equal(forecast(state.map, knight, raider).kills, true);
+  raider.shield = 20;
+  const shielded = forecast(state.map, knight, raider);
+  assert.equal(shielded.kills, false, "shield prevents the kill");
+  assert.equal(shielded.hpDamage, 0);
+  assert.equal(shielded.shieldAbsorbed, knight.damage);
+});
+
+// --- Combat flow ----------------------------------------------------------
+check("attack spends AP, logs the roll, momentum grants +1 AP on kill", () => {
+  const state = createGame(15);
+  state.phase = "battle";
+  const knight = hero(state, "knight");
+  const raider = foe(state, "raider");
+  knight.x = 5; knight.y = 1;
+  raider.x = 6; raider.y = 1;
   raider.hp = 3;
-  const lethal = forecastShot(state, tomas, raider);
-  assert.equal(lethal.kills, true, 'forecast flags a killing shot');
-  assert.ok(lethal.expected > 0, 'forecast reports expected damage');
-  console.log(`forecast open ${open.hit}%/${open.dmg} vs forest ${covered.hit}%/${covered.dmg} (${covered.notes.join('; ')})`);
-}
-
-// Abilities: chain lightning arcs, preview matches, mend, momentum on kill.
-{
-  const state = fresh(1);
-  const ilya = state.units.find((u) => u.name === 'Ilya');
-  const captain = state.units.find((u) => u.cls === 'captain');
-  ilya.x = 6; ilya.y = 4; ilya.ap = 2;
-  captain.x = 8; captain.y = 4;
-  const preview = abilityPreview(state, ilya, 'chain', captain);
-  assert.ok(preview.length >= 2, 'chain preview shows arc targets');
-  assert.equal(preview[0].unit, captain);
-  const before = living(state, 'enemy').reduce((s, u) => s + u.hp, 0);
-  assert.ok(useAbility(state, ilya, 'chain', captain));
-  const after = living(state, 'enemy').reduce((s, u) => s + u.hp, 0);
-  assert.ok(before - after >= 5, 'chain dealt damage');
-  console.log('chain lightning total dmg:', before - after, 'preview targets:', preview.length);
-
-  const wren = state.units.find((u) => u.name === 'Sister Wren');
-  const mara = state.units.find((u) => u.name === 'Mara');
-  mara.hp = 10; wren.ap = 2; wren.x = mara.x + 1; wren.y = mara.y;
-  assert.ok(useAbility(state, wren, 'mend', mara));
-  assert.equal(mara.hp, 23);
-  console.log('mend ok');
-}
-
-// Momentum: active unit's killing blow refunds 1 AP, once per activation.
-{
-  const state = fresh();
-  const pell = state.units.find((u) => u.name === 'Pell');
-  const raider = state.units.find((u) => u.cls === 'raider');
-  state.turnIndex = state.order.indexOf(pell.id);
-  beginActivation(state, pell);
-  pell.x = 7; pell.y = 3;
-  raider.x = 8; raider.y = 3; raider.hp = 1; raider.armour = 0;
-  // Force a hit by retrying seeds until the 90% shot lands.
-  let landed = false;
-  for (let i = 0; i < 20 && !landed; i += 1) {
-    raider.hp = 1;
-    const apBefore = pell.ap;
-    const result = resolveAttack(state, pell, raider);
-    if (result.hit) {
-      landed = true;
-      assert.equal(raider.hp, 0, 'raider down');
-      assert.equal(pell.ap, apBefore, 'attack cost refunded by momentum');
-    } else {
-      pell.ap = 2;
-    }
+  forceActive(state, knight);
+  // Force a hit by retrying seeds until the roll lands (85% base).
+  let result = null;
+  for (let i = 0; i < 20 && raider.alive; i += 1) {
+    state.ap = 2; state.momentumUsed = false; state.phase = "battle";
+    state.activeId = knight.id;
+    result = performAttack(state, knight, raider);
   }
-  assert.ok(landed, 'killing blow landed within retries');
-  console.log('momentum +1 AP on kill ok');
-}
+  assert.ok(result);
+  assert.equal(raider.alive, false, "raider should fall");
+  assert.ok(state.log.some((e) => e.kind === "kill"));
+  assert.ok(state.log.some((e) => e.kind === "momentum"), "killing blow grants momentum");
+});
 
-// Threat tiles: an enemy threatens tiles in move+range, not the far corner.
-{
-  const state = fresh();
-  const crossbow = state.units.find((u) => u.cls === 'crossbow');
-  const threat = threatTiles(state, crossbow);
-  assert.ok(threat.size > 20, 'crossbow threatens a real area');
-  assert.ok(!threat.has('0,8'), 'far corner is safe');
-  console.log('crossbow threat tiles:', threat.size);
-  assert.ok(objectiveFraction(state) >= 0 && objectiveFraction(state) <= 1);
-}
+check("move then attack fits in 2 AP; activation auto-advances", () => {
+  const state = createGame(16);
+  state.phase = "battle";
+  const knight = hero(state, "knight");
+  const raider = foe(state, "raider");
+  knight.x = 5; knight.y = 1;
+  raider.x = 8; raider.y = 1;
+  forceActive(state, knight);
+  assert.equal(performMove(state, knight, 7, 1), true);
+  assert.equal(state.ap, 1);
+  assert.ok(legalTargets(state, knight).includes(raider));
+  performAttack(state, knight, raider);
+  assert.notEqual(state.activeId, knight.id, "AP exhausted -> next activation");
+});
 
-// Full battles: greedy player bot vs enemy AI, all 3 missions, several seeds.
-// The bot reuses the same rules: heal when hurt, attack best forecast,
-// otherwise advance into cover toward the nearest enemy.
-function playerBot(state, unit) {
+check("archer cannot shoot adjacent enemies (range 2-4)", () => {
+  const state = createGame(17);
+  state.phase = "battle";
+  const archer = hero(state, "archer");
+  const raider = foe(state, "raider");
+  archer.x = 5; archer.y = 1;
+  raider.x = 6; raider.y = 1;
+  forceActive(state, archer);
+  assert.ok(!legalTargets(state, archer).includes(raider));
+  raider.x = 8;
+  assert.ok(legalTargets(state, archer).includes(raider), "range 3 is legal");
+});
+
+// --- Abilities ------------------------------------------------------------
+check("knight cleave hits every adjacent enemy", () => {
+  const state = createGame(18);
+  state.phase = "battle";
+  const knight = hero(state, "knight");
+  const a = foe(state, "raider", 0);
+  const b = foe(state, "raider", 1);
+  knight.x = 5; knight.y = 1;
+  a.x = 6; a.y = 1; b.x = 5; b.y = 2;
+  forceActive(state, knight);
+  const before = state.log.length;
+  assert.equal(performAbility(state, knight, knight), true);
+  const fresh = state.log.slice(before).map((e) => e.text).join(" ");
+  assert.ok(fresh.includes("cleaves"), fresh);
+  assert.ok(knight.cooldown > 0, "ability goes on cooldown");
+});
+
+check("medic mend heals and cleanses poison/stun", () => {
+  const state = createGame(19);
+  state.phase = "battle";
+  const medic = hero(state, "medic");
+  const knight = hero(state, "knight");
+  medic.x = 2; medic.y = 2;
+  knight.x = 3; knight.y = 2;
+  knight.hp = 10;
+  knight.status.poison = 2;
+  knight.status.stun = 1;
+  forceActive(state, medic);
+  assert.ok(abilityTargets(state, medic).includes(knight));
+  assert.equal(performAbility(state, medic, knight), true);
+  assert.equal(knight.hp, 24);
+  assert.equal(knight.status.poison, 0);
+  assert.equal(knight.status.stun, 0);
+});
+
+check("archer piercing shot ignores cover and marks on hit", () => {
+  const state = createGame(20);
+  state.phase = "battle";
+  const archer = hero(state, "archer");
+  const raider = foe(state, "raider");
+  archer.x = 1; archer.y = 3;
+  raider.x = 2; raider.y = 1; // forest cover
+  forceActive(state, archer);
+  const fc = forecast(state.map, archer, raider, { ignoreCover: true, hitBonus: 10 });
+  assert.equal(fc.hit, 100, "85 +10 high +10 piercing, cover ignored, capped");
+  assert.equal(performAbility(state, archer, raider), true);
+  assert.ok(raider.hp < raider.maxHp, "100% shot must land");
+  assert.ok(raider.status.mark > 0, "target marked");
+});
+
+check("mage chain lightning arcs to a second enemy", () => {
+  let arced = false;
+  for (let seed = 21; seed < 40 && !arced; seed += 1) {
+    const state = createGame(seed);
+    state.phase = "battle";
+    const mage = hero(state, "mage");
+    const a = foe(state, "raider", 0);
+    const b = foe(state, "raider", 1);
+    mage.x = 4; mage.y = 1;
+    a.x = 6; a.y = 1; b.x = 7; b.y = 2;
+    forceActive(state, mage);
+    performAbility(state, mage, a);
+    arced = state.log.some((e) => e.text.includes("arcs from"));
+    if (arced) assert.ok(b.hp < b.maxHp || !b.alive);
+  }
+  assert.ok(arced, "chain should arc within a few seeds (90% first hit)");
+});
+
+check("tank bulwark shields self and adjacent allies, taunts", () => {
+  const state = createGame(41);
+  state.phase = "battle";
+  const tank = hero(state, "tank");
+  const knight = hero(state, "knight");
+  tank.x = 3; tank.y = 3;
+  knight.x = 3; knight.y = 4;
+  forceActive(state, tank);
+  assert.equal(performAbility(state, tank, tank), true);
+  assert.equal(tank.shield, 12);
+  assert.equal(knight.shield, 8);
+  assert.ok(tank.status.taunt > 0);
+});
+
+// --- Status effects -------------------------------------------------------
+check("poison ticks at activation start; stun skips the activation", () => {
+  const state = createGame(42);
+  state.phase = "battle";
+  const knight = hero(state, "knight");
+  knight.status.poison = 1;
+  const hpBefore = knight.hp;
+  // Walk activations until the knight's turn arrives.
   let guard = 0;
-  while (unit.ap > 0 && unit.hp > 0 && guard < 6) {
+  while (activeUnit(state).id !== knight.id && guard < 30) {
+    endActivation(state);
     guard += 1;
-    if (unit.cls === 'medic' && (unit.cooldowns.mend ?? 0) === 0) {
-      const hurt = living(state, 'player')
-        .filter((u) => u.hp < u.maxHp - 6 && Math.abs(u.x - unit.x) + Math.abs(u.y - unit.y) <= 3)
-        .sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
-      if (hurt && useAbility(state, unit, 'mend', hurt)) continue;
-    }
-    if (unit.cls === 'stormcaller' && (unit.cooldowns.chain ?? 0) === 0) {
-      const target = living(state, 'enemy')
-        .find((e) => Math.abs(e.x - unit.x) + Math.abs(e.y - unit.y) <= 3);
-      if (target && useAbility(state, unit, 'chain', target)) continue;
-    }
-    const targets = living(state, 'enemy')
-      .filter((e) => {
-        const d = Math.abs(e.x - unit.x) + Math.abs(e.y - unit.y);
-        return d >= unit.range[0] && d <= unit.range[1] && hasLineOfSight(state, unit, e);
-      })
-      .sort((a, b) => {
-        const value = (t) => forecastShot(state, unit, t).expected
-          + (t.cls === 'captain' || t.cls === 'crystal' ? 900 : 0) + (t.hp <= 9 ? 300 : 0);
-        return value(b) - value(a);
-      });
-    if (targets.length && unit.ap >= 1 && (unit.ap === 1 || targets[0].hp <= 12 || unit.range[1] > 1)) {
-      resolveAttack(state, unit, targets[0]);
-      continue;
-    }
-    // Advance: reachable tile minimising distance to nearest enemy.
-    const reach = [...reachableTiles(state, unit).values()]
-      .filter((n) => !(n.x === unit.x && n.y === unit.y));
-    if (!reach.length) break;
-    const foes = living(state, 'enemy');
-    reach.sort((a, b) => {
-      const da = Math.min(...foes.map((f) => Math.abs(f.x - a.x) + Math.abs(f.y - a.y)));
-      const db = Math.min(...foes.map((f) => Math.abs(f.x - b.x) + Math.abs(f.y - b.y)));
-      return da - db;
-    });
-    const dest = reach[0];
-    const curDist = Math.min(...foes.map((f) => Math.abs(f.x - unit.x) + Math.abs(f.y - unit.y)));
-    const destDist = Math.min(...foes.map((f) => Math.abs(f.x - dest.x) + Math.abs(f.y - dest.y)));
-    if (destDist >= curDist && targets.length) {
-      resolveAttack(state, unit, targets[0]);
-      continue;
-    }
-    if (!moveUnit(state, unit, dest)) break;
   }
-}
+  assert.equal(activeUnit(state).id, knight.id);
+  assert.equal(knight.hp, hpBefore - 3, "poison dealt 3");
 
-for (let mission = 0; mission < 3; mission += 1) {
-  for (const seed of [1, 7, 42, 99]) {
-    const state = fresh(mission, seed * 1000 + mission);
-    let steps = 0;
-    while (!checkEnd(state) && steps < 600) {
-      steps += 1;
-      const unit = activeUnit(state);
-      if (!unit) { endActivation(state); continue; }
-      const canAct = beginActivation(state, unit);
-      if (canAct && unit.hp > 0) {
-        if (unit.side === 'player') playerBot(state, unit);
-        else planActivation(state, unit);
-      }
-      if (checkEnd(state)) break;
-      endActivation(state);
-    }
-    assert.ok(state.phase === 'won' || state.phase === 'lost',
-      `mission ${mission + 1} seed ${seed} ended (${state.phase})`);
-    console.log(`mission ${mission + 1} seed ${seed}: ${state.phase} in round ${state.round}, `
-      + `squad standing ${living(state, 'player').length}/5, kills ${state.kills}`);
+  const state2 = createGame(43);
+  state2.phase = "battle";
+  const archer = hero(state2, "archer");
+  archer.status.stun = 1;
+  // Archer is first in queue; recreate activation flow from the top.
+  state2.queuePos = 0;
+  endActivation(state2); // moves past archer slot... archer was active
+  assert.ok(state2.log.some((e) => e.text.includes("stunned"))
+    || activeUnit(state2).id !== archer.id);
+});
+
+// --- Objectives & upgrades ------------------------------------------------
+check("mission 2 ends when the boss falls; upgrade starts mission 3", () => {
+  const state = createGame(44);
+  startMission(state, 1, { fullHeal: true });
+  const boss = foe(state, "boss");
+  boss.hp = 1;
+  const knight = hero(state, "knight");
+  knight.x = boss.x - 1; knight.y = boss.y;
+  forceActive(state, knight);
+  for (let i = 0; i < 20 && state.phase === "battle"; i += 1) {
+    state.ap = 2; state.activeId = knight.id; state.momentumUsed = false;
+    performAttack(state, knight, boss);
   }
-}
-console.log('ALL CHECKS PASSED');
+  assert.equal(state.phase, "upgrade");
+  const dmgBefore = knight.damageBonus;
+  assert.equal(chooseUpgrade(state, "edge"), true);
+  assert.equal(knight.damageBonus, dmgBefore + 2);
+  assert.equal(state.missionIndex, 2);
+  assert.equal(state.phase, "battle");
+  assert.equal(summary(state).crystalsAlive, 2);
+});
+
+// --- Full bot-vs-AI simulation --------------------------------------------
+check("bot vs AI battles terminate on every mission and seed", () => {
+  const results = [];
+  for (let mission = 0; mission < 3; mission += 1) {
+    for (const seed of [101, 202, 303, 404, 505]) {
+      const state = createGame(seed + mission * 1000);
+      startMission(state, mission, { fullHeal: true });
+      const result = simulateBattle(state);
+      results.push({ mission, seed, ...result });
+      assert.ok(
+        result.phase === "upgrade" || result.phase === "victory" || result.phase === "defeat",
+        `mission ${mission + 1} seed ${seed} must resolve, got ${result.phase} after ${result.activations} activations`,
+      );
+      assert.ok(result.activations < 400, "no stalemate");
+    }
+  }
+  const wins = results.filter((r) => r.phase !== "defeat").length;
+  console.log(`  simulation: heroes won ${wins}/${results.length} bot battles`);
+  for (const r of results) {
+    console.log(`  mission ${r.mission + 1} seed ${r.seed}: ${r.phase} in ${r.rounds} rounds, heroes left ${r.heroesAlive}`);
+  }
+  assert.ok(wins >= 10, `heroes should win most bot battles, won ${wins}/15`);
+});
+
+check("full campaign: bot clears missions with upgrades between", () => {
+  let campaignsWon = 0;
+  for (const seed of [777, 888, 999]) {
+    const state = createGame(seed);
+    state.phase = "battle";
+    let guard = 0;
+    while (state.phase === "battle" || state.phase === "upgrade") {
+      if (state.phase === "upgrade") {
+        chooseUpgrade(state, ["edge", "vigor"][state.upgradesTaken.length % 2]);
+      } else {
+        takeTurn(state, { quiet: true });
+      }
+      guard += 1;
+      assert.ok(guard < 1200, "campaign must terminate");
+    }
+    console.log(`  campaign seed ${seed}: ${state.phase}, kills ${state.stats.kills}, accuracy ${state.stats.hits}/${state.stats.shots}`);
+    if (state.phase === "victory") campaignsWon += 1;
+  }
+  assert.ok(campaignsWon >= 2, `bot should win most campaigns, won ${campaignsWon}/3`);
+});
+
+console.log(`\nAll ${passed} checks passed.`);

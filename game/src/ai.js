@@ -1,117 +1,208 @@
-// Enemy AI: for each activation it scores every reachable tile paired with
-// every shot from that tile — expected damage, kill bonus, cover, high ground,
-// focus on wounded/medics, avoiding overwatch lanes — then executes the best
-// plan through the real rules.
-import { coverValue, dist, forecastShot, hasLineOfSight, inRange, reachableTiles } from './board.js';
-import { living, moveUnit, resolveAttack, useAbility } from './game.js';
+// Decision-making for enemies and for the hero bot used in simulation.
+// Both sides score the same things a human weighs: lethal shots first,
+// then expected damage, cover, high ground, and distance to the fight.
 
-function targetValue(state, attacker, target, fromTile) {
-  const ghost = { ...attacker, x: fromTile.x, y: fromTile.y };
-  if (!inRange(ghost, target) || !hasLineOfSight(state, ghost, target)) return null;
-  const f = forecastShot(state, ghost, target);
-  let score = f.expected * 2.2;
-  if (f.kills) score += 26; // secure the kill (and the momentum AP)
-  else if (f.critKills) score += 9;
-  else if (target.hp <= target.maxHp * 0.35) score += 7; // finish the wounded
-  if (target.cls === 'medic') score += 6; // shoot the healer
-  if (target.cls === 'stormcaller' || target.cls === 'longbow') score += 3;
-  if (target.marked > 0) score += 4;
-  return { score, forecast: f };
+import { terrainAt, manhattan, forecast, canTarget } from "./board.js";
+import {
+  activeUnit, legalMoves, legalTargets, performMove, performAttack,
+  performAbility, abilityTargets, endActivation, log,
+} from "./game.js";
+
+function targetScore(state, attacker, defender, opts = {}) {
+  const fc = forecast(state.map, attacker, defender, opts);
+  let score = fc.expected * 10;
+  if (fc.kills) score += 500 + fc.hit;
+  if (defender.kind === "medic") score += 18; // kill the healer
+  if (defender.kind === "mage" || defender.kind === "archer") score += 8;
+  if (defender.status.taunt > 0 && attacker.faction === "enemy") score += 120;
+  score += (1 - defender.hp / defender.maxHp) * 25;
+  return { score, fc };
 }
 
-function tileSafety(state, unit, tile) {
-  let score = coverValue(state, tile.x, tile.y) * 0.22;
-  // Prefer not to end beside several enemies who can flank next round.
-  const adjacentFoes = living(state, 'player').filter((p) => dist(p, tile) === 1).length;
-  score -= adjacentFoes * (unit.cls === 'brute' || unit.cls === 'captain' ? 1 : 4);
-  // Ending inside an overwatch lane invites a free reaction shot.
-  for (const watcher of living(state, 'player')) {
-    if (!watcher.overwatch) continue;
-    const ghost = { ...watcher };
-    if (inRange(ghost, tile) && hasLineOfSight(state, ghost, tile)) score -= 6;
+function bestTargetFrom(state, attacker, targets) {
+  let best = null;
+  for (const target of targets) {
+    const { score, fc } = targetScore(state, attacker, target);
+    if (!best || score > best.score) best = { target, score, fc };
   }
-  // Melee units want to close; shooters want standoff distance.
-  const nearest = Math.min(...living(state, 'player').map((p) => dist(p, tile)), 99);
-  if (unit.range[1] === 1) score -= nearest * 1.6;
-  else score -= Math.abs(nearest - 3) * 1.1;
+  return best;
+}
+
+// Score a destination tile: can I shoot from there, am I covered,
+// am I closer to my prey, am I standing next to a brute like a fool?
+function tileScore(state, unit, x, y, prey) {
+  const ghost = { ...unit, x, y };
+  let score = 0;
+  const t = terrainAt(state.map, x, y);
+  if (t.cover) score += 22;
+  if (t.high) score += 16;
+  const foes = state.units.filter((u) => u.alive && u.faction !== unit.faction);
+  const shootable = foes.filter((f) => canTarget(state.map, ghost, f));
+  if (shootable.length) {
+    const best = bestTargetFrom(state, ghost, shootable);
+    score += 90 + best.score;
+  }
+  if (prey) score -= manhattan(x, y, prey.x, prey.y) * 9;
+  if (unit.rangeMin >= 2) {
+    const nearest = Math.min(...foes.map((f) => manhattan(x, y, f.x, f.y)));
+    if (nearest <= 1) score -= 60; // archers hate company
+    if (nearest >= 2 && nearest <= 4) score += 12;
+  }
+  // Never be the second hero crowding Warlord Vex: his slam hits everyone.
+  const boss = foes.find((f) => f.kind === "boss");
+  if (boss && unit.faction === "hero" && manhattan(x, y, boss.x, boss.y) === 1) {
+    const othersAdjacent = state.units.filter(
+      (u) => u.alive && u.faction === "hero" && u.id !== unit.id
+        && manhattan(u.x, u.y, boss.x, boss.y) === 1,
+    ).length;
+    if (othersAdjacent >= 1) score -= 85;
+  }
+  // Fragile heroes keep a step back from brutes.
+  if (unit.faction === "hero" && unit.maxHp <= 30) {
+    const bruteNear = foes.some(
+      (f) => f.kind === "brute" && manhattan(x, y, f.x, f.y) === 1,
+    );
+    if (bruteNear) score -= 35;
+  }
   return score;
 }
 
-// Plan one full activation (up to 2 AP, plus momentum). Returns a short
-// description for tests.
-export function planActivation(state, unit) {
-  const actions = [];
+function pickPrey(state, unit) {
+  const foes = state.units.filter((u) => u.alive && u.faction !== unit.faction);
+  if (!foes.length) return null;
+  const taunter = foes.find((f) => f.status.taunt > 0);
+  if (taunter && unit.faction === "enemy") return taunter;
+  return foes
+    .map((f) => ({
+      f,
+      score: manhattan(unit.x, unit.y, f.x, f.y) * 6
+        + f.hp * 0.4
+        - (f.kind === "medic" ? 14 : 0)
+        - (f.kind === "crystal" ? 10 : 0),
+    }))
+    .sort((a, b) => a.score - b.score)[0].f;
+}
+
+function tryAbility(state, unit) {
+  if (!unit.ability || unit.cooldown > 0 || state.ap < 1) return false;
+  const id = unit.ability.id;
+  const targets = abilityTargets(state, unit);
+  if (!targets.length) return false;
+
+  if (id === "mend") {
+    const hurt = targets
+      .filter((a) => a.hp <= a.maxHp - 8 || a.status.poison > 0 || a.status.stun > 0)
+      .sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
+    if (hurt) return performAbility(state, unit, hurt);
+    return false;
+  }
+  if (id === "cleave") {
+    const adjacent = state.units.filter(
+      (u) => u.alive && u.faction === "enemy" && manhattan(u.x, u.y, unit.x, unit.y) === 1,
+    );
+    if (adjacent.length >= 2) return performAbility(state, unit, unit);
+    return false;
+  }
+  if (id === "bulwark") {
+    const nearFoes = state.units.filter(
+      (u) => u.alive && u.faction === "enemy" && manhattan(u.x, u.y, unit.x, unit.y) <= 3,
+    ).length;
+    if (nearFoes >= 2 && unit.shield < 6) return performAbility(state, unit, unit);
+    return false;
+  }
+  if (id === "piercing") {
+    const covered = targets.filter((t) => terrainAt(state.map, t.x, t.y).cover > 0);
+    const pool = covered.length ? covered : targets;
+    const best = bestTargetFrom(state, unit, pool);
+    if (best && (covered.length || best.fc.kills)) {
+      return performAbility(state, unit, best.target);
+    }
+    return false;
+  }
+  if (id === "chain") {
+    const clustered = targets.filter((t) => state.units.some(
+      (u) => u.alive && u.faction === "enemy" && u.id !== t.id
+        && manhattan(u.x, u.y, t.x, t.y) <= 2,
+    ));
+    const pool = clustered.length ? clustered : targets;
+    const best = bestTargetFrom(state, unit, pool);
+    if (best && (clustered.length || best.fc.kills)) {
+      return performAbility(state, unit, best.target);
+    }
+    return false;
+  }
+  return false;
+}
+
+// One full activation for whoever is active. Used by the UI for enemies
+// (stepped with delays there) and by the simulator for both sides.
+export function takeTurn(state, opts = {}) {
+  const unit = activeUnit(state);
+  if (!unit || state.phase !== "battle") return false;
+  if (unit.kind === "crystal") { endActivation(state); return true; }
+
   let guard = 0;
-  while (unit.ap > 0 && unit.hp > 0 && guard < 5) {
+  while (state.phase === "battle" && activeUnit(state)?.id === unit.id && state.ap > 0) {
     guard += 1;
-    // Captain rallies early while the crew is healthy.
-    if (unit.cls === 'captain' && state.round <= 2 && unit.abilities.includes('rally')
-      && (unit.cooldowns.rally ?? 0) === 0 && living(state, 'enemy').length >= 4) {
-      if (useAbility(state, unit, 'rally')) { actions.push('rally'); continue; }
-    }
-    // Hexer marks the most dangerous unmarked player in reach.
-    if (unit.cls === 'hexer' && (unit.cooldowns.hex ?? 0) === 0) {
-      const prey = living(state, 'player')
-        .filter((p) => p.marked === 0 && dist(unit, p) <= 3 && hasLineOfSight(state, unit, p))
-        .sort((a, b) => b.dmg - a.dmg)[0];
-      if (prey && useAbility(state, unit, 'hex', prey)) { actions.push('hex'); continue; }
-    }
-    // Crossbow marks a healthy target it cannot finish, setting up the crew.
-    if (unit.cls === 'crossbow' && (unit.cooldowns.mark ?? 0) === 0 && unit.ap === 2) {
-      const prey = living(state, 'player')
-        .filter((p) => p.marked === 0 && p.hp > 14 && dist(unit, p) <= 5 && hasLineOfSight(state, unit, p))
-        .sort((a, b) => b.hp - a.hp)[0];
-      if (prey && useAbility(state, unit, 'mark', prey)) { actions.push('mark'); continue; }
+    if (guard > 8) break;
+
+    if (tryAbility(state, unit)) continue;
+
+    const targets = legalTargets(state, unit);
+    const best = targets.length ? bestTargetFrom(state, unit, targets) : null;
+
+    // Shoot now if the shot is good, or if this is our last AP.
+    if (best && (best.fc.hit >= 60 || best.fc.kills || state.ap === 1)) {
+      performAttack(state, unit, best.target);
+      continue;
     }
 
-    const reach = [...reachableTiles(state, unit).values()];
-    const canMove = unit.ap >= 1;
-    let best = null;
-    for (const tile of reach) {
-      const moveCost = (tile.x === unit.x && tile.y === unit.y) ? 0 : 1;
-      if (moveCost > unit.ap) continue;
-      const safety = tileSafety(state, unit, tile);
-      // Option A: move (or stay) then shoot — needs AP for both.
-      if (unit.ap - moveCost >= 1) {
-        for (const target of living(state, 'player')) {
-          const v = targetValue(state, unit, target, tile);
-          if (!v) continue;
-          const total = v.score + safety - moveCost * 0.5;
-          if (!best || total > best.total) best = { total, tile, target, moveCost };
-        }
-      }
-      // Option B: just reposition toward the fight.
-      if (canMove && moveCost === 1) {
-        const total = safety - 2;
-        if (!best || total > best.total) best = { total, tile, target: null, moveCost };
-      }
+    // Otherwise reposition toward prey / cover / a firing line.
+    const prey = pickPrey(state, unit);
+    const reach = legalMoves(state, unit);
+    if (!reach.size) {
+      if (best) { performAttack(state, unit, best.target); continue; }
+      break;
     }
-    if (!best) break;
-    if (best.moveCost === 1 && (best.tile.x !== unit.x || best.tile.y !== unit.y)) {
-      if (!moveUnit(state, unit, best.tile)) break;
-      actions.push('move');
-      if (unit.hp === 0) break; // overwatch got them
+    let bestTile = null;
+    for (const node of reach.values()) {
+      const score = tileScore(state, unit, node.x, node.y, prey);
+      if (!bestTile || score > bestTile.score) bestTile = { ...node, score };
     }
-    if (best.target && unit.ap >= 1 && best.target.hp > 0) {
-      // Brute/captain sometimes bash instead of a plain hit when it can stun.
-      const bashReady = unit.abilities.includes('shieldBash')
-        && (unit.cooldowns.shieldBash ?? 0) === 0 && dist(unit, best.target) === 1;
-      // Raiders open with venom on a healthy target beside them.
-      const venomReady = unit.abilities.includes('venom')
-        && (unit.cooldowns.venom ?? 0) === 0 && dist(unit, best.target) === 1
-        && best.target.venom === 0 && best.target.hp > 12;
-      if (bashReady && best.target.hp > 9 && useAbility(state, unit, 'shieldBash', best.target)) {
-        actions.push('shieldBash');
-      } else if (venomReady && useAbility(state, unit, 'venom', best.target)) {
-        actions.push('venom');
-      } else {
-        resolveAttack(state, unit, best.target);
-        actions.push('attack');
-      }
-    } else if (best.moveCost === 0) {
-      break; // nothing useful: hold position
+    const stayScore = tileScore(state, unit, unit.x, unit.y, prey);
+    if (bestTile && bestTile.score > stayScore + 2) {
+      performMove(state, unit, bestTile.x, bestTile.y);
+      continue;
     }
-    if (actions.length && actions[actions.length - 1] === 'move' && !best.target && unit.ap === 0) break;
+    if (best) { performAttack(state, unit, best.target); continue; }
+    if (bestTile && prey && manhattan(bestTile.x, bestTile.y, prey.x, prey.y)
+      < manhattan(unit.x, unit.y, prey.x, prey.y)) {
+      performMove(state, unit, bestTile.x, bestTile.y);
+      continue;
+    }
+    break;
   }
-  return actions;
+
+  if (state.phase === "battle" && activeUnit(state)?.id === unit.id) {
+    if (!opts.quiet) log(state, `${unit.name} ends the activation.`);
+    endActivation(state);
+  }
+  return true;
+}
+
+// Full bot-vs-AI battle for balance tests. Returns when the mission
+// resolves or the activation cap is hit (a stalemate is a bug signal).
+export function simulateBattle(state, maxActivations = 400) {
+  let activations = 0;
+  while (state.phase === "battle" && activations < maxActivations) {
+    takeTurn(state, { quiet: true });
+    activations += 1;
+  }
+  return {
+    phase: state.phase,
+    activations,
+    rounds: state.round,
+    heroesAlive: state.units.filter((u) => u.faction === "hero" && u.alive).length,
+    enemiesAlive: state.units.filter((u) => u.faction === "enemy" && u.alive).length,
+  };
 }

@@ -1,355 +1,390 @@
-// Boot, input (mouse + keyboard), enemy activation pacing and the frame loop.
-// ?seed=N fixes the battle RNG. ?shot=cover|brief|ability|victory stages a
-// screenshot scene and sets window.__shotReady once painted.
-import { ABILITIES, UPGRADES } from './config.js';
-import { abilityPreview, forecastShot, hasLineOfSight, inRange, reachableTiles, threatTiles, unitAt } from './board.js';
+// Browser wiring: input (mouse + keyboard), enemy-turn pacing, overlays,
+// forecast preview and screenshot staging. All rules live in game.js.
+
+import { RULES_TEXT, UPGRADES } from "./config.js";
+import { forecast, unitAt, key } from "./board.js";
 import {
-  activeUnit, beginActivation, canAttack, checkEnd, createCampaign, endActivation,
-  living, moveUnit, resolveAttack, startMission, useAbility,
-} from './game.js';
-import { planActivation } from './ai.js';
-import { draw, layoutButtons, pxToTile, VIEW_H, VIEW_W } from './render.js';
-import { stageShot } from './shots.js';
-import { isMuted, sfx, toggleMute } from './audio.js';
+  createGame, activeUnit, unitById, legalMoves, legalTargets,
+  abilityTargets, performMove, performAttack, performAbility,
+  endActivation, chooseUpgrade, summary,
+} from "./game.js";
+import { takeTurn } from "./ai.js";
+import {
+  drawBoard, initiativeHtml, unitHtml, forecastHtml, logHtml, TILE, esc,
+} from "./render.js";
+import { sfx, toggleMute, isMuted } from "./audio.js";
+import { applyShot } from "./shots.js";
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const ctx = canvas.getContext('2d');
+const $ = (id) => document.getElementById(id);
+const canvas = $("board");
 
-function fitCanvas() {
-  const scale = Math.min(window.innerWidth / VIEW_W, window.innerHeight / VIEW_H);
-  canvas.width = VIEW_W;
-  canvas.height = VIEW_H;
-  canvas.style.width = `${Math.floor(VIEW_W * scale)}px`;
-  canvas.style.height = `${Math.floor(VIEW_H * scale)}px`;
-}
-window.addEventListener('resize', fitCanvas);
-fitCanvas();
-
-const params = new URLSearchParams(window.location.search);
-const seed = Number.parseInt(params.get('seed') ?? '', 10);
-let campaign = createCampaign(Number.isInteger(seed) ? seed : Math.floor(Math.random() * 1e9));
-let state = startMission(campaign);
-
+let state = createGame();
 const ui = {
-  hover: null, cursor: { x: 2, y: 4 }, ability: null, inspect: null, help: false,
-  reachable: null, targets: [], path: null, forecast: null, forecastTarget: null,
-  abilityPreview: [], threat: null, showThreat: true,
-  buttons: [], upgradeChoices: [], muted: false,
+  mode: "attack", // attack | ability
+  cursor: { x: 1, y: 1 },
+  hover: null,
+  selectedId: null,
+  forecastTargetId: null,
+  reach: null,
+  targets: [],
 };
-let enemyTimer = 0;
-let activationStarted = false;
+let enemyTimer = null;
+let fastForward = false;
+let bannerTimer = null;
 
-function announce(msg) { status.textContent = msg; }
+const shotMode = new URLSearchParams(location.search).get("shot");
+let shotOverlay = null;
+if (shotMode) {
+  const staged = applyShot(state, shotMode);
+  shotOverlay = staged.overlay;
+  if (staged.cursor) ui.cursor = staged.cursor;
+  if (staged.forecastTargetId) ui.forecastTargetId = staged.forecastTargetId;
+  if (staged.mode) ui.mode = staged.mode;
+  ui.selectedId = state.activeId;
+}
 
-function refreshUi() {
-  const active = activeUnit(state);
-  ui.reachable = null;
+function isHeroTurn() {
+  const unit = activeUnit(state);
+  return state.phase === "battle" && unit && unit.faction === "hero";
+}
+
+function refreshHighlights() {
+  const unit = activeUnit(state);
+  ui.reach = null;
   ui.targets = [];
-  ui.path = null;
-  ui.forecast = null;
-  ui.forecastTarget = null;
-  ui.abilityPreview = [];
-  if (state.phase === 'won' && campaign.missionIndex < 2 && ui.upgradeChoices.length === 0) {
-    const pool = [...UPGRADES];
-    ui.upgradeChoices = [];
-    for (let i = 0; i < 3; i += 1) {
-      ui.upgradeChoices.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+  if (!unit || state.phase !== "battle" || unit.faction !== "hero") return;
+  ui.reach = legalMoves(state, unit);
+  ui.targets = ui.mode === "ability" ? abilityTargets(state, unit) : legalTargets(state, unit);
+}
+
+function currentForecast() {
+  const unit = activeUnit(state);
+  if (!unit || unit.faction !== "hero" || state.phase !== "battle") return null;
+  const focus = ui.hover || ui.cursor;
+  let target = focus ? unitAt(state.units, focus.x, focus.y) : null;
+  if (!target && ui.forecastTargetId) target = unitById(state, ui.forecastTargetId);
+  if (!target || target.faction !== "enemy") return null;
+  if (ui.mode === "ability" && unit.ability) {
+    if (unit.ability.id === "piercing") {
+      return { attacker: unit, target, label: "Piercing Shot",
+        fc: forecast(state.map, unit, target, { ignoreCover: true, hitBonus: 10, hitBonusName: "Piercing Shot" }) };
     }
+    if (unit.ability.id === "chain") {
+      return { attacker: unit, target, label: "Chain Lightning",
+        fc: forecast(state.map, unit, target, { hitBonus: 5, hitBonusName: "Arc charge" }) };
+    }
+    if (unit.ability.id === "cleave") {
+      return { attacker: unit, target, label: "Cleave (75%)",
+        fc: forecast(state.map, unit, target, { damageScale: 0.75 }) };
+    }
+    return null;
   }
-  if (state.phase === 'play' && active && active.side === 'player' && active.ap > 0) {
-    if (ui.ability) {
-      const ability = ABILITIES[ui.ability];
-      if (ability.target === 'enemy') {
-        ui.targets = living(state, 'enemy').filter((t) => inRange(active, t, ability.range)
-          && (hasLineOfSight(state, active, t) || Math.abs(active.x - t.x) + Math.abs(active.y - t.y) <= 1));
-      } else if (ability.target === 'ally') {
-        ui.targets = living(state, 'player').filter((t) => inRange(active, t, ability.range));
-      }
-      const focusTile = ui.hover ?? ui.cursor;
-      const target = focusTile ? unitAt(state, focusTile.x, focusTile.y) : null;
-      if (target && ui.targets.includes(target)) {
-        ui.abilityPreview = abilityPreview(state, active, ui.ability, target);
-        ui.inspect = target;
-      }
-    } else {
-      ui.reachable = reachableTiles(state, active);
-      ui.targets = living(state, 'enemy').filter((t) => canAttack(state, active, t));
-      const focusTile = ui.hover ?? ui.cursor;
-      if (focusTile) {
-        const node = ui.reachable.get(`${focusTile.x},${focusTile.y}`);
-        if (node && node.path.length > 1) ui.path = node.path;
-        const target = unitAt(state, focusTile.x, focusTile.y);
-        if (target && canAttack(state, active, target)) {
-          ui.forecast = forecastShot(state, active, target);
-          ui.forecastTarget = target;
-          ui.inspect = target;
-        }
-      }
-    }
+  return { attacker: unit, target, label: unit.weapon,
+    fc: forecast(state.map, unit, target) };
+}
+
+function showBanner() {
+  const banner = $("banner");
+  if (!state.banner) { banner.hidden = true; return; }
+  $("banner-title").textContent = state.banner.title;
+  $("banner-text").textContent = state.banner.text;
+  banner.hidden = false;
+  if (!shotMode) {
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => { state.banner = null; banner.hidden = true; }, 2600);
   }
-  // Threat wash for the inspected enemy (toggle with T); computed last so
-  // it follows inspect changes made by forecast/ability hover above.
-  ui.threat = (ui.showThreat && state.phase === 'play' && ui.inspect?.side === 'enemy'
-    && ui.inspect.hp > 0) ? threatTiles(state, ui.inspect) : null;
-  ui.buttons = layoutButtons(state, ui);
-  ui.muted = isMuted();
 }
 
-function afterAction(sound) {
-  if (sound) sound();
-  const end = checkEnd(state);
-  if (end === 'won') { sfx.win(); announce('Victory. Choose an upgrade.'); }
-  if (end === 'lost') { sfx.lose(); announce('Defeat.'); }
-  const active = activeUnit(state);
-  if (state.phase === 'play' && active && active.ap <= 0) advanceTurn();
-  refreshUi();
-}
+function render() {
+  refreshHighlights();
+  drawBoard(canvas, state, ui);
+  const unit = activeUnit(state);
+  $("mission-line").textContent = state.mission.name;
+  $("objective-line").textContent = state.mission.objective;
+  $("stat-round").textContent = state.round;
+  $("stat-ap").textContent = state.phase === "battle" ? state.ap : "—";
+  $("stat-active").textContent = unit && state.phase === "battle"
+    ? `${unit.faction === "hero" ? "▶" : "●"} ${unit.name}` : "—";
+  $("initiative").innerHTML = initiativeHtml(state, 6);
+  const inspected = unitById(state, ui.selectedId) || unit;
+  $("unit-panel").innerHTML = unitHtml(inspected, state);
+  const fc = currentForecast();
+  $("forecast-panel").innerHTML = fc
+    ? forecastHtml(fc.attacker, fc.target, fc.fc, fc.label)
+    : forecastHtml(null, null, null);
+  $("log-panel").innerHTML = logHtml(state, 4);
 
-function advanceTurn() {
-  ui.ability = null;
-  ui.inspect = null;
-  endActivation(state);
-  activationStarted = false;
-  enemyTimer = 0;
-  if (checkEnd(state)) { refreshUi(); return; }
-  beginCurrent();
-}
+  const heroTurn = isHeroTurn();
+  $("btn-attack").disabled = !heroTurn;
+  $("btn-ability").disabled = !heroTurn || !unit.ability || unit.cooldown > 0;
+  $("btn-ability").textContent = unit && unit.ability
+    ? `2 · ${unit.ability.name}${unit.cooldown > 0 ? ` (${unit.cooldown})` : ""}`
+    : "2 · Ability";
+  $("btn-attack").classList.toggle("armed", ui.mode === "attack" && heroTurn);
+  $("btn-ability").classList.toggle("armed", ui.mode === "ability" && heroTurn);
+  $("btn-end").disabled = state.phase !== "battle";
+  $("btn-end").textContent = heroTurn ? "Space · End turn" : "Space · Skip enemy";
+  $("btn-mute").textContent = isMuted() ? "M · Sound off" : "M · Sound on";
 
-function beginCurrent() {
-  const active = activeUnit(state);
-  if (!active || state.phase !== 'play') { refreshUi(); return; }
-  if (!activationStarted) {
-    activationStarted = true;
-    const canAct = beginActivation(state, active);
-    announce(`${active.name}, ${active.title}, ${active.side === 'player' ? 'your move' : 'enemy move'}.`);
-    if (!canAct || active.hp === 0) {
-      if (checkEnd(state)) { refreshUi(); return; }
-      advanceTurn();
-      return;
-    }
+  $("overlay-brief").hidden = !(state.phase === "brief");
+  if (state.phase === "brief") {
+    $("brief-mission").innerHTML = `<strong>${esc(state.mission.name)}</strong>`;
+    $("brief-text").textContent = `${state.mission.objective} ${state.mission.brief}`;
   }
-  refreshUi();
+  $("overlay-upgrade").hidden = state.phase !== "upgrade";
+  if (state.phase === "upgrade") renderUpgrades();
+  const ended = state.phase === "victory" || state.phase === "defeat";
+  $("overlay-end").hidden = !ended;
+  if (ended) renderEnd();
+  showBanner();
 }
 
-function playerClickTile(tile) {
-  const active = activeUnit(state);
-  if (state.phase !== 'play' || !active || active.side !== 'player') return;
-  const target = unitAt(state, tile.x, tile.y);
-  if (ui.ability) {
-    const ability = ABILITIES[ui.ability];
-    if (ability.target === 'self') return;
-    if (target && ui.targets.includes(target)) {
-      const id = ui.ability;
-      ui.ability = null;
-      if (useAbility(state, active, id, target)) {
-        afterAction(id === 'mend' || id === 'ward' ? sfx.heal : sfx.ability);
-      }
-    } else {
-      ui.ability = null;
-      refreshUi();
-    }
+function renderUpgrades() {
+  const grid = $("upgrade-grid");
+  if (grid.dataset.mission === String(state.missionIndex)) return;
+  grid.dataset.mission = String(state.missionIndex);
+  grid.innerHTML = "";
+  for (const upgrade of UPGRADES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.innerHTML = `${esc(upgrade.name)}<small>${esc(upgrade.text)}</small>`;
+    btn.addEventListener("click", () => {
+      chooseUpgrade(state, upgrade.id);
+      grid.dataset.mission = "";
+      sfx.victory();
+      afterAction();
+    });
+    grid.appendChild(btn);
+  }
+}
+
+function renderEnd() {
+  const s = summary(state);
+  const accuracy = s.stats.shots ? Math.round((s.stats.hits / s.stats.shots) * 100) : 0;
+  $("end-title").textContent = state.phase === "victory" ? "🏆 The ford is free!" : "The oath-band has fallen";
+  $("end-text").textContent = state.phase === "victory"
+    ? "Both Ward Crystals shattered, Warlord Vex defeated, and every raider routed. The Cinder Oath holds."
+    : "The warband keeps the ford — this time. Cover, high ground and Momentum will turn the next attempt.";
+  $("end-stats").innerHTML =
+    `Missions won <strong>${s.stats.missionsWon}/3</strong> · Kills <strong>${s.stats.kills}</strong> · ` +
+    `Accuracy <strong>${accuracy}%</strong> (${s.stats.hits}/${s.stats.shots}) · ` +
+    `Healing <strong>${s.stats.heals}</strong> · Upgrades <strong>${s.upgradesTaken.join(", ") || "none"}</strong>`;
+}
+
+function soundForLog(fromIndex) {
+  const fresh = state.log.slice(fromIndex);
+  if (fresh.some((e) => e.kind === "kill")) sfx.kill();
+  else if (fresh.some((e) => e.text.includes("Chain") || e.text.includes("arcs"))) sfx.chain();
+  else if (fresh.some((e) => e.kind === "heal")) sfx.heal();
+  else if (fresh.some((e) => e.kind === "hit")) sfx.hit();
+  else if (fresh.some((e) => e.kind === "miss")) sfx.miss();
+  else if (fresh.some((e) => e.kind === "momentum")) sfx.turn();
+}
+
+function afterAction() {
+  const unit = activeUnit(state);
+  if (unit) {
+    ui.selectedId = unit.id;
+    if (unit.faction === "hero") ui.cursor = { x: unit.x, y: unit.y };
+  }
+  ui.mode = "attack";
+  ui.forecastTargetId = null;
+  render();
+  scheduleEnemies();
+}
+
+function scheduleEnemies() {
+  clearTimeout(enemyTimer);
+  if (shotMode) return;
+  if (state.phase !== "battle") {
+    if (state.phase === "victory") sfx.victory();
+    if (state.phase === "defeat") sfx.defeat();
     return;
   }
-  if (target && target.side === 'enemy' && canAttack(state, active, target)) {
-    const result = resolveAttack(state, active, target);
-    afterAction(result.hit ? sfx.hit : sfx.miss);
-    return;
-  }
-  if (target) { ui.inspect = target; sfx.select(); refreshUi(); return; }
-  if (ui.reachable?.has(`${tile.x},${tile.y}`) && active.ap >= 1) {
-    if (moveUnit(state, active, tile)) afterAction(sfx.move);
-  }
+  const unit = activeUnit(state);
+  if (!unit || unit.faction === "hero") return;
+  enemyTimer = setTimeout(() => {
+    const before = state.log.length;
+    takeTurn(state);
+    soundForLog(before);
+    afterAction();
+  }, fastForward ? 30 : 620);
 }
 
-function chooseAbility(id) {
-  const active = activeUnit(state);
-  if (state.phase !== 'play' || !active || active.side !== 'player') return;
-  const ability = ABILITIES[id];
-  if (!ability || active.ap < 1 || (active.cooldowns[id] ?? 0) > 0) return;
-  if (ability.target === 'self') {
-    ui.ability = null;
-    if (useAbility(state, active, id)) afterAction(sfx.ability);
-    return;
+function skipEnemies() {
+  fastForward = true;
+  clearTimeout(enemyTimer);
+  let guard = 0;
+  while (state.phase === "battle" && guard < 40) {
+    const unit = activeUnit(state);
+    if (!unit || unit.faction === "hero") break;
+    takeTurn(state);
+    guard += 1;
   }
-  ui.ability = ui.ability === id ? null : id;
-  sfx.select();
-  refreshUi();
+  fastForward = false;
+  afterAction();
 }
 
-function pressButton(button) {
-  if (!button || button.disabled) return;
-  if (button.id === 'begin') {
-    state.phase = 'play';
-    activationStarted = false;
-    beginCurrent();
+function actOnTile(x, y) {
+  if (state.phase !== "battle") return;
+  const unit = activeUnit(state);
+  const clicked = unitAt(state.units, x, y);
+  ui.cursor = { x, y };
+  if (!isHeroTurn()) {
+    if (clicked) ui.selectedId = clicked.id;
+    render();
+    return;
+  }
+  const before = state.log.length;
+
+  if (ui.mode === "ability" && unit.ability) {
+    const targets = abilityTargets(state, unit);
+    if (unit.ability.id === "cleave" || unit.ability.id === "bulwark") {
+      if (performAbility(state, unit, unit)) {
+        if (unit.ability.id === "bulwark") sfx.shield(); else soundForLog(before);
+        afterAction();
+        return;
+      }
+    }
+    if (clicked && targets.includes(clicked)) {
+      if (performAbility(state, unit, clicked)) {
+        soundForLog(before);
+        afterAction();
+        return;
+      }
+    }
+  }
+
+  if (clicked && clicked.faction === "enemy" && legalTargets(state, unit).includes(clicked)) {
+    performAttack(state, unit, clicked);
+    soundForLog(before);
+    afterAction();
+    return;
+  }
+
+  if (ui.reach && ui.reach.has(key(x, y))) {
+    performMove(state, unit, x, y);
+    sfx.move();
+    afterAction();
+    return;
+  }
+
+  if (clicked) {
+    ui.selectedId = clicked.id;
+    ui.forecastTargetId = clicked.faction === "enemy" ? clicked.id : null;
     sfx.select();
-  } else if (button.id === 'wait') {
-    advanceTurn();
-  } else if (button.id === 'overwatch') {
-    const active = activeUnit(state);
-    if (active && active.ap >= 1) {
-      active.ap -= 1;
-      active.overwatch = true;
-      state.log.push(`${active.name} sets overwatch.`);
-      afterAction(sfx.select);
-    }
-  } else if (button.id.startsWith('ability:')) {
-    chooseAbility(button.id.slice('ability:'.length));
-  } else if (button.id.startsWith('upgrade:')) {
-    const id = button.id.slice('upgrade:'.length);
-    if (id === 'vitality') campaign.bonus.hp += 5;
-    if (id === 'edge') campaign.bonus.dmg += 1;
-    if (id === 'boots') campaign.bonus.move += 1;
-    if (id === 'focus') campaign.bonus.acc += 6;
-    campaign.missionIndex += 1;
-    ui.upgradeChoices = [];
-    state = startMission(campaign);
-    activationStarted = false;
-    announce(state.mission.name);
-    refreshUi();
-    sfx.win();
-  } else if (button.id === 'retry') {
-    if (state.phase === 'won') campaign = createCampaign(campaign.seed);
-    state = startMission(campaign);
-    ui.upgradeChoices = [];
-    activationStarted = false;
-    refreshUi();
   }
+  render();
 }
 
-function canvasPos(event) {
+function tileFromEvent(event) {
   const rect = canvas.getBoundingClientRect();
-  return {
-    x: (event.clientX - rect.left) * (VIEW_W / rect.width),
-    y: (event.clientY - rect.top) * (VIEW_H / rect.height),
-  };
+  const x = Math.floor(((event.clientX - rect.left) / rect.width) * canvas.width / TILE);
+  const y = Math.floor(((event.clientY - rect.top) / rect.height) * canvas.height / TILE);
+  return { x, y };
 }
 
-canvas.addEventListener('mousemove', (event) => {
-  const pos = canvasPos(event);
-  ui.hover = pxToTile(pos.x, pos.y);
-  if (ui.hover) {
-    ui.cursor = ui.hover;
-    const unit = unitAt(state, ui.hover.x, ui.hover.y);
-    if (unit && !(ui.forecastTarget && unit !== ui.forecastTarget)) ui.inspect = unit;
-  }
-  refreshUi();
+canvas.addEventListener("click", (event) => {
+  const { x, y } = tileFromEvent(event);
+  actOnTile(x, y);
 });
-canvas.addEventListener('click', (event) => {
-  const pos = canvasPos(event);
-  if (ui.help) { ui.help = false; return; }
-  const button = ui.buttons.find((b) => pos.x >= b.x && pos.x <= b.x + b.w
-    && pos.y >= b.y && pos.y <= b.y + b.h);
-  if (button) { pressButton(button); return; }
-  const tile = pxToTile(pos.x, pos.y);
-  if (tile) playerClickTile(tile);
+canvas.addEventListener("mousemove", (event) => {
+  const tile = tileFromEvent(event);
+  if (!ui.hover || ui.hover.x !== tile.x || ui.hover.y !== tile.y) {
+    ui.hover = tile;
+    render();
+  }
+});
+canvas.addEventListener("mouseleave", () => { ui.hover = null; render(); });
+
+$("btn-begin").addEventListener("click", () => {
+  state.phase = "battle";
+  const unit = activeUnit(state);
+  if (unit) { ui.selectedId = unit.id; ui.cursor = { x: unit.x, y: unit.y }; }
+  sfx.turn();
+  afterAction();
+});
+$("btn-attack").addEventListener("click", () => { ui.mode = "attack"; sfx.select(); render(); });
+$("btn-ability").addEventListener("click", () => {
+  const unit = activeUnit(state);
+  if (!isHeroTurn() || !unit.ability || unit.cooldown > 0) return;
+  ui.mode = "ability";
+  sfx.select();
+  if (unit.ability.id === "cleave" || unit.ability.id === "bulwark") {
+    actOnTile(unit.x, unit.y);
+    return;
+  }
+  render();
+});
+$("btn-end").addEventListener("click", () => {
+  if (state.phase !== "battle") return;
+  if (isHeroTurn()) {
+    endActivation(state);
+    sfx.turn();
+    afterAction();
+  } else {
+    skipEnemies();
+  }
+});
+$("btn-help").addEventListener("click", () => { $("overlay-help").hidden = false; });
+$("btn-close-help").addEventListener("click", () => { $("overlay-help").hidden = true; });
+$("btn-mute").addEventListener("click", () => { toggleMute(); render(); });
+function restart() {
+  clearTimeout(enemyTimer);
+  state = createGame();
+  ui.mode = "attack";
+  ui.selectedId = state.activeId;
+  const unit = activeUnit(state);
+  if (unit) ui.cursor = { x: unit.x, y: unit.y };
+  $("upgrade-grid").dataset.mission = "";
+  render();
+}
+$("btn-restart").addEventListener("click", restart);
+$("btn-again").addEventListener("click", restart);
+
+document.addEventListener("keydown", (event) => {
+  const k = event.key;
+  if (k === " " || k.startsWith("Arrow")) event.preventDefault();
+  if (!$("overlay-help").hidden && (k === "Escape" || k.toLowerCase() === "h")) {
+    $("overlay-help").hidden = true;
+    return;
+  }
+  if (state.phase === "brief" && (k === "Enter" || k === " ")) {
+    $("btn-begin").click();
+    return;
+  }
+  switch (k) {
+    case "ArrowLeft": ui.cursor.x = Math.max(0, ui.cursor.x - 1); break;
+    case "ArrowRight": ui.cursor.x = Math.min(11, ui.cursor.x + 1); break;
+    case "ArrowUp": ui.cursor.y = Math.max(0, ui.cursor.y - 1); break;
+    case "ArrowDown": ui.cursor.y = Math.min(8, ui.cursor.y + 1); break;
+    case "Enter": actOnTile(ui.cursor.x, ui.cursor.y); return;
+    case "1": ui.mode = "attack"; break;
+    case "2": $("btn-ability").click(); return;
+    case " ":
+      if (state.phase === "battle") {
+        if (isHeroTurn()) { endActivation(state); sfx.turn(); afterAction(); }
+        else skipEnemies();
+      }
+      return;
+    default:
+      if (k.toLowerCase() === "h") { $("overlay-help").hidden = !$("overlay-help").hidden; return; }
+      if (k.toLowerCase() === "m") { toggleMute(); break; }
+      if (k.toLowerCase() === "r") { restart(); return; }
+      return;
+  }
+  const hovered = unitAt(state.units, ui.cursor.x, ui.cursor.y);
+  if (hovered) ui.selectedId = hovered.id;
+  render();
 });
 
-window.addEventListener('keydown', (event) => {
-  const k = event.key.toLowerCase();
-  if (k === 'h') { ui.help = !ui.help; return; }
-  if (k === 'm') { ui.muted = toggleMute(); refreshUi(); return; }
-  if (k === 't') { ui.showThreat = !ui.showThreat; refreshUi(); return; }
-  if (ui.help) { ui.help = false; return; }
-  if (k === 'r' && (state.phase === 'lost' || state.phase === 'won' || state.phase === 'play')) {
-    pressButton({ id: 'retry', disabled: false });
-    return;
-  }
-  if (state.phase === 'brief' && (k === 'enter' || k === ' ')) {
-    pressButton(ui.buttons.find((b) => b.id === 'begin'));
-    return;
-  }
-  if (state.phase !== 'play') return;
-  const active = activeUnit(state);
-  if (k === 'escape') { ui.ability = null; refreshUi(); return; }
-  if (k === ' ' && active?.side === 'player') { event.preventDefault(); advanceTurn(); return; }
-  if ((k === '1' || k === '2') && active?.side === 'player') {
-    const id = active.abilities[Number(k) - 1];
-    if (id) chooseAbility(id);
-    return;
-  }
-  const moves = { arrowup: [0, -1], arrowdown: [0, 1], arrowleft: [-1, 0], arrowright: [1, 0], w: [0, -1], s: [0, 1], a: [-1, 0], d: [1, 0] };
-  if (moves[k]) {
-    event.preventDefault();
-    ui.cursor = {
-      x: Math.max(0, Math.min(11, ui.cursor.x + moves[k][0])),
-      y: Math.max(0, Math.min(8, ui.cursor.y + moves[k][1])),
-    };
-    ui.hover = ui.cursor;
-    const unit = unitAt(state, ui.cursor.x, ui.cursor.y);
-    if (unit) ui.inspect = unit;
-    refreshUi();
-    return;
-  }
-  if (k === 'enter') playerClickTile(ui.cursor);
-});
-
-// Enemy pacing: one activation every ~0.9 s so the player can follow it.
-function stepEnemy(dt) {
-  const active = activeUnit(state);
-  if (state.phase !== 'play' || !active || active.side !== 'enemy') return;
-  enemyTimer += dt;
-  if (enemyTimer < 0.85) return;
-  enemyTimer = 0;
-  const before = living(state, 'player').reduce((sum, u) => sum + u.hp, 0);
-  planActivation(state, active);
-  const after = living(state, 'player').reduce((sum, u) => sum + u.hp, 0);
-  if (after < before) sfx.hit(); else sfx.move();
-  if (checkEnd(state)) { refreshUi(); return; }
-  advanceTurn();
+$("brief-rules").innerHTML = RULES_TEXT.map((r) => `<li>${esc(r)}</li>`).join("");
+$("help-rules").innerHTML = RULES_TEXT.map((r) => `<li>${esc(r)}</li>`).join("");
+if (shotOverlay === "brief") state.phase = "brief";
+ui.selectedId = ui.selectedId || state.activeId;
+if (!shotMode) {
+  const first = activeUnit(state);
+  if (first) ui.cursor = { x: first.x, y: first.y };
 }
-
-function tickFx(dt) {
-  for (const unit of state.units) {
-    unit.dx += (unit.x - unit.dx) * Math.min(1, dt * 7);
-    unit.dy += (unit.y - unit.dy) * Math.min(1, dt * 7);
-    if (Math.abs(unit.x - unit.dx) < 0.01) unit.dx = unit.x;
-    if (Math.abs(unit.y - unit.dy) < 0.01) unit.dy = unit.y;
-    unit.flash = Math.max(0, unit.flash - dt);
-  }
-  state.shake = Math.max(0, state.shake - dt);
-  for (const f of state.floats) f.t += dt;
-  state.floats = state.floats.filter((f) => f.t < 1.15);
-  for (const p of state.particles) {
-    p.t += dt;
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.vy += 3.2 * dt;
-  }
-  state.particles = state.particles.filter((p) => p.t < p.life);
-}
-
-const shot = params.get('shot');
-if (shot) {
-  const staged = stageShot(shot);
-  state = staged.state;
-  campaign = state.campaign;
-  Object.assign(ui, staged.ui);
-  if (shot === 'victory') {
-    ui.upgradeChoices = [UPGRADES[0], UPGRADES[1], UPGRADES[2]];
-  }
-  activationStarted = true;
-  refreshUi();
-  // refreshUi clears forecast unless hover is set; staged hover already is.
-  let painted = 0;
-  const paint = () => {
-    draw(ctx, state, ui, 1.25);
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  };
-  requestAnimationFrame(paint);
-} else {
-  refreshUi();
-  let last = performance.now();
-  const frame = (now) => {
-    requestAnimationFrame(frame);
-    const dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    stepEnemy(dt);
-    tickFx(dt);
-    draw(ctx, state, ui, now / 1000);
-  };
-  requestAnimationFrame(frame);
-}
+render();
+window.__cinderOath = { get state() { return state; }, ui };

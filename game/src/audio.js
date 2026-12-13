@@ -1,47 +1,69 @@
-// Tiny WebAudio synth: clicks, shots, hits, heals, victory. No audio files.
-// Starts on first user gesture; M toggles mute.
+// Tiny WebAudio synth: no audio files, no network. Sounds are short
+// oscillator envelopes chosen per event; mute is one keypress away.
+
 let ctx = null;
 let muted = false;
+
+export function isMuted() {
+  return muted;
+}
 
 export function toggleMute() {
   muted = !muted;
   return muted;
 }
-export function isMuted() { return muted; }
 
-function ensure() {
-  if (!ctx) {
-    try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { ctx = null; }
-  }
-  if (ctx && ctx.state === 'suspended') ctx.resume();
+function ensureContext() {
+  if (typeof window === "undefined") return null;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  if (!ctx) ctx = new AC();
+  if (ctx.state === "suspended") ctx.resume();
   return ctx;
 }
 
-function tone(freq, dur, type = 'sine', gain = 0.08, slide = 0) {
-  if (muted || !ensure()) return;
-  const t = ctx.currentTime;
-  const osc = ctx.createOscillator();
-  const amp = ctx.createGain();
+function tone(freq, start, dur, type = "triangle", gain = 0.12) {
+  const ac = ensureContext();
+  if (!ac || muted) return;
+  const osc = ac.createOscillator();
+  const amp = ac.createGain();
+  const t0 = ac.currentTime + start;
   osc.type = type;
-  osc.frequency.setValueAtTime(freq, t);
-  if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
-  amp.gain.setValueAtTime(gain, t);
-  amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-  osc.connect(amp).connect(ctx.destination);
-  osc.start(t);
-  osc.stop(t + dur);
+  osc.frequency.setValueAtTime(freq, t0);
+  amp.gain.setValueAtTime(0.0001, t0);
+  amp.gain.exponentialRampToValueAtTime(gain, t0 + 0.012);
+  amp.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(amp).connect(ac.destination);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.02);
+}
+
+function slide(from, to, start, dur, type = "sawtooth", gain = 0.07) {
+  const ac = ensureContext();
+  if (!ac || muted) return;
+  const osc = ac.createOscillator();
+  const amp = ac.createGain();
+  const t0 = ac.currentTime + start;
+  osc.type = type;
+  osc.frequency.setValueAtTime(from, t0);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(30, to), t0 + dur);
+  amp.gain.setValueAtTime(gain, t0);
+  amp.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(amp).connect(ac.destination);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.02);
 }
 
 export const sfx = {
-  select: () => tone(660, 0.07, 'triangle', 0.05),
-  move: () => tone(240, 0.12, 'sine', 0.05, 120),
-  shoot: () => tone(920, 0.14, 'square', 0.035, -620),
-  hit: () => { tone(150, 0.18, 'sawtooth', 0.07, -70); tone(80, 0.22, 'sine', 0.09, -30); },
-  miss: () => tone(520, 0.16, 'sine', 0.04, 260),
-  heal: () => { tone(523, 0.16, 'sine', 0.05); setTimeout(() => tone(784, 0.2, 'sine', 0.05), 90); },
-  ability: () => tone(440, 0.2, 'triangle', 0.06, 330),
-  momentum: () => { tone(784, 0.12, 'triangle', 0.06); setTimeout(() => tone(1175, 0.16, 'triangle', 0.06), 80); },
-  down: () => tone(220, 0.4, 'sawtooth', 0.06, -160),
-  win: () => [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.28, 'triangle', 0.07), i * 130)),
-  lose: () => [392, 330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.32, 'triangle', 0.07), i * 160)),
+  select() { tone(660, 0, 0.07, "sine", 0.06); },
+  move() { tone(330, 0, 0.09, "triangle", 0.07); tone(392, 0.06, 0.09, "triangle", 0.06); },
+  hit() { slide(220, 70, 0, 0.16, "square", 0.09); tone(140, 0, 0.14, "triangle", 0.12); },
+  miss() { slide(900, 300, 0, 0.14, "sine", 0.05); },
+  kill() { tone(523, 0, 0.12); tone(659, 0.09, 0.12); tone(784, 0.18, 0.2); },
+  heal() { tone(523, 0, 0.14, "sine", 0.08); tone(784, 0.1, 0.2, "sine", 0.08); },
+  chain() { slide(1400, 200, 0, 0.2, "sawtooth", 0.06); slide(1100, 160, 0.08, 0.18, "sawtooth", 0.05); },
+  shield() { tone(196, 0, 0.22, "triangle", 0.1); tone(294, 0.05, 0.2, "triangle", 0.08); },
+  turn() { tone(440, 0, 0.08, "sine", 0.05); },
+  victory() { [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.13, 0.28, "triangle", 0.11)); },
+  defeat() { [392, 330, 262, 196].forEach((f, i) => tone(f, i * 0.16, 0.3, "triangle", 0.1)); },
 };

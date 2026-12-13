@@ -1,404 +1,432 @@
-// Core rules: initiative turn order, 2 AP per activation, attacks, abilities,
-// status effects (venom, mark, stun, ward shield, overwatch), momentum on a
-// killing blow (+1 AP once per activation) and win checks.
-// No DOM here — main.js drives it, ai.js plans enemy activations through it.
-import { ABILITIES, CLASSES, MISSIONS, SQUAD } from './config.js';
-import { dist, forecastShot, hasLineOfSight, inRange, reachableTiles, terrainAt, unitAt } from './board.js';
+// Cinder Oath Tactics — battle engine.
+// Owns state transitions only: activations, actions, status, objectives,
+// upgrades. Rendering, input and enemy decision-making live elsewhere.
 
-let nextId = 1;
+import { HERO_CLASSES, ENEMY_TYPES, MISSIONS, UPGRADES } from "./config.js";
+import {
+  terrainAt, reachableTiles, canTarget, forecast, missReason,
+  manhattan, hasLos, adjacentTiles, unitAt,
+} from "./board.js";
 
-export function makeUnit(cls, name, side, x, y, bonus = {}) {
-  const c = CLASSES[cls];
-  return {
-    id: nextId++, cls, name, side, x, y,
-    title: c.title, hp: c.hp + (bonus.hp ?? 0), maxHp: c.hp + (bonus.hp ?? 0),
-    move: c.move + (bonus.move ?? 0), range: c.range, dmg: c.dmg, acc: c.acc,
-    armour: c.armour, speed: c.speed, abilities: [...c.abilities],
-    ap: 0, shield: 0, marked: 0, venom: 0, stunned: false, overwatch: false,
-    dmgBonus: 0, cooldowns: {}, done: false, dx: x, dy: y, flash: 0,
-    momentumUsed: false,
+let nextUnitId = 1;
+
+export function makeRng(seed) {
+  let s = (seed >>> 0) || 1;
+  return () => {
+    s |= 0; s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-export function createCampaign(seed = 1) {
+function freshStatus() {
+  return { poison: 0, stun: 0, mark: 0, taunt: 0 };
+}
+
+function makeHero(classId, x, y) {
+  const c = HERO_CLASSES[classId];
   return {
-    seed, rngState: seed >>> 0 || 1, missionIndex: 0,
-    bonus: { hp: 0, dmg: 0, move: 0, acc: 0 },
-    squadHp: null, // carried between missions (healed 50% of missing on victory)
+    id: `u${nextUnitId++}`, faction: "hero", kind: classId,
+    name: c.heroName, title: c.name, glyph: c.glyph, color: c.color,
+    x, y, maxHp: c.hp, hp: c.hp, damage: c.damage, move: c.move,
+    speed: c.speed, rangeMin: c.rangeMin, rangeMax: c.rangeMax,
+    weapon: c.weapon, ability: c.ability, blurb: c.blurb,
+    alive: true, shield: 0, cooldown: 0,
+    damageBonus: 0, accuracyBonus: 0, status: freshStatus(),
   };
 }
 
-// Small deterministic RNG so a seed always plays the same battle.
-export function roll(state) {
-  state.rngState = (state.rngState * 1664525 + 1013904223) >>> 0;
-  return state.rngState / 4294967296;
+function makeEnemy(typeId, x, y, index) {
+  const c = ENEMY_TYPES[typeId];
+  const label = typeId === "boss" || typeId === "crystal"
+    ? c.name : `${c.name} ${index + 1}`;
+  return {
+    id: `u${nextUnitId++}`, faction: "enemy", kind: typeId,
+    name: label, title: c.name, glyph: c.glyph, color: c.color,
+    x, y, maxHp: c.hp, hp: c.hp, damage: c.damage, move: c.move,
+    speed: c.speed, rangeMin: c.rangeMin, rangeMax: c.rangeMax,
+    weapon: c.weapon, ability: null, blurb: c.blurb,
+    alive: true, shield: 0, cooldown: 0,
+    damageBonus: 0, accuracyBonus: 0, status: freshStatus(),
+  };
 }
 
-export function startMission(campaign) {
-  const mission = MISSIONS[campaign.missionIndex];
-  const units = [];
-  SQUAD.forEach((member, i) => {
-    const [x, y] = mission.deploy[i];
-    const u = makeUnit(member.cls, member.name, 'player', x, y, campaign.bonus);
-    if (campaign.squadHp && campaign.squadHp[member.cls] != null) {
-      u.hp = Math.max(1, Math.min(u.maxHp, campaign.squadHp[member.cls]));
-    }
-    units.push(u);
-  });
-  for (const e of mission.enemies) units.push(makeUnit(e.cls, e.name, 'enemy', e.x, e.y));
+export function createGame(seed = 20261213) {
   const state = {
-    campaign, mission, rngState: (campaign.seed + campaign.missionIndex * 7919) >>> 0 || 1, map: mission.map, units,
-    round: 1, order: [], turnIndex: 0, phase: 'brief', // brief|play|won|lost
-    log: [`${mission.name}. ${mission.objective}`],
-    floats: [], particles: [], shake: 0, kills: 0,
-    bonus: campaign.bonus,
+    seed, rng: makeRng(seed),
+    phase: "brief", // brief | battle | upgrade | victory | defeat
+    missionIndex: 0, mission: null, map: null,
+    heroes: Object.keys(HERO_CLASSES).map((id, i) => makeHero(id, i, 0)),
+    units: [], queue: [], queuePos: 0, round: 1,
+    activeId: null, ap: 0, momentumUsed: false,
+    log: [], banner: null, fx: [],
+    upgradesTaken: [],
+    stats: { shots: 0, hits: 0, kills: 0, heals: 0, rounds: 0, missionsWon: 0 },
   };
-  beginRound(state);
+  startMission(state, 0, { fullHeal: true });
+  state.phase = "brief";
   return state;
 }
 
-export function living(state, side) {
-  return state.units.filter((u) => u.hp > 0 && (side == null || u.side === side));
+export function startMission(state, missionIndex, opts = {}) {
+  const mission = MISSIONS[missionIndex];
+  state.missionIndex = missionIndex;
+  state.mission = mission;
+  state.map = mission.map;
+  state.phase = "battle";
+  state.round = 1;
+  state.fx = [];
+  state.banner = null;
+
+  const counters = {};
+  const enemies = mission.enemies.map(([type, x, y]) => {
+    counters[type] = (counters[type] || 0) + 1;
+    return makeEnemy(type, x, y, counters[type] - 1);
+  });
+
+  state.heroes.forEach((hero, i) => {
+    const [x, y] = mission.heroSpawns[i];
+    hero.x = x; hero.y = y;
+    hero.alive = true;
+    hero.shield = 0;
+    hero.cooldown = 0;
+    hero.status = freshStatus();
+    hero.hp = opts.fullHeal
+      ? hero.maxHp
+      : Math.min(hero.maxHp, Math.max(hero.hp, Math.ceil(hero.maxHp * 0.8)));
+  });
+
+  state.units = [...state.heroes, ...enemies];
+  buildQueue(state);
+  log(state, `— ${mission.name} —`);
+  log(state, `Objective: ${mission.objective}`);
+  beginActivation(state);
+  return state;
+}
+
+export function log(state, text, kind = "info") {
+  state.log.push({ text, kind, round: state.round });
+  if (state.log.length > 220) state.log.splice(0, state.log.length - 220);
+}
+
+export function buildQueue(state) {
+  state.queue = state.units
+    .filter((u) => u.alive && u.kind !== "crystal")
+    .sort((a, b) => (b.speed - a.speed) || (a.faction === b.faction ? 0 : a.faction === "hero" ? -1 : 1))
+    .map((u) => u.id);
+  state.queuePos = 0;
+}
+
+export function unitById(state, id) {
+  return state.units.find((u) => u.id === id) || null;
 }
 
 export function activeUnit(state) {
-  const id = state.order[state.turnIndex];
-  return state.units.find((u) => u.id === id && u.hp > 0) ?? null;
+  return unitById(state, state.activeId);
 }
 
-// Initiative: fastest first; ties go to the player squad, then roster order.
-export function beginRound(state) {
-  state.order = living(state)
-    .filter((u) => u.cls !== 'crystal')
-    .sort((a, b) => b.speed - a.speed || (a.side === b.side ? a.id - b.id : a.side === 'player' ? -1 : 1))
-    .map((u) => u.id);
-  state.turnIndex = 0;
-  for (const u of state.units) { u.done = false; u.overwatch = false; }
-}
-
-function log(state, text) {
-  state.log.push(text);
-  if (state.log.length > 40) state.log.shift();
-}
-
-export function addFloat(state, x, y, text, colour) {
-  state.floats.push({ x, y, text, colour, t: 0 });
-}
-
-export function burst(state, x, y, colour, n = 14) {
-  for (let i = 0; i < n; i += 1) {
-    const a = roll(state) * Math.PI * 2;
-    const sp = 0.6 + roll(state) * 2.2;
-    state.particles.push({
-      x: x + 0.5, y: y + 0.5, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.8,
-      t: 0, life: 0.45 + roll(state) * 0.4, colour,
-    });
+// NOW + NEXT rail: living queued units from the current position, wrapping.
+export function initiativeRail(state, count = 8) {
+  const rail = [];
+  const seen = new Set();
+  for (let step = 0; step < state.queue.length * 2 && rail.length < count; step += 1) {
+    const id = state.queue[(state.queuePos + step) % state.queue.length];
+    const unit = unitById(state, id);
+    if (!unit || !unit.alive) continue;
+    if (seen.has(id)) break; // one entry per unit; next round repeats the order
+    seen.add(id);
+    rail.push({ unit, now: step === 0, nextRound: state.queuePos + step >= state.queue.length });
   }
+  return rail;
 }
 
-// Momentum: a killing blow by the active unit refunds 1 AP, once per
-// activation — finishing a wounded foe can turn into a reposition or a
-// second shot, so target order inside an activation matters.
-function grantMomentum(state, killer, victim) {
-  // Momentum is a covenant trait: only the player's squad rides a kill.
-  if (!killer || killer.side !== 'player' || killer.hp <= 0 || killer.momentumUsed) return;
-  if (activeUnit(state) !== killer || victim.cls === 'crystal') return;
-  killer.momentumUsed = true;
-  killer.ap += 1;
-  addFloat(state, killer.x, killer.y, 'MOMENTUM +1 AP', '#ffe082');
-  log(state, `${killer.name} rides the momentum (+1 AP).`);
-}
-
-// Damage through ward shield first. Returns actual HP lost.
-// `killer` (optional) is credited for momentum when the target falls.
-export function dealDamage(state, target, amount, sourceName, killer = null) {
-  let left = amount;
-  if (target.shield > 0) {
-    const absorbed = Math.min(target.shield, left);
-    target.shield -= absorbed;
-    left -= absorbed;
-    if (absorbed > 0) addFloat(state, target.x, target.y, `ward −${absorbed}`, '#9fd8e8');
-  }
-  const wasAlive = target.hp > 0;
-  target.hp = Math.max(0, target.hp - left);
-  target.flash = 0.25;
-  if (left > 0) addFloat(state, target.x, target.y, `−${left}`, '#ffd166');
-  burst(state, target.x, target.y, target.side === 'player' ? '#7fd4c1' : '#ff9a7a', left > 0 ? 12 : 4);
-  if (wasAlive && target.hp === 0) {
-    log(state, `${target.name} (${target.title}) is down${sourceName ? ` — ${sourceName}` : ''}.`);
-    burst(state, target.x, target.y, '#ffffff', 26);
-    if (target.side === 'enemy' && target.cls !== 'crystal') state.kills += 1;
-    if (killer && killer.side !== target.side) grantMomentum(state, killer, target);
-  }
-  return left;
-}
-
-export function healUnit(state, target, amount) {
-  const healed = Math.min(target.maxHp - target.hp, amount);
-  target.hp += healed;
-  addFloat(state, target.x, target.y, `+${healed} HP`, '#8be28b');
-  burst(state, target.x, target.y, '#8be28b', 10);
-  return healed;
-}
-
-// Start-of-activation upkeep: venom ticks, cooldowns fall, AP refreshes.
-// Returns false when the unit cannot act (stunned / dead from venom).
-export function beginActivation(state, unit) {
-  unit.ap = 2;
-  unit.momentumUsed = false;
-  for (const k of Object.keys(unit.cooldowns)) {
-    if (unit.cooldowns[k] > 0) unit.cooldowns[k] -= 1;
-  }
-  if (unit.marked > 0) unit.marked -= 1;
-  if (unit.venom > 0) {
-    unit.venom -= 1;
-    log(state, `Venom bites ${unit.name} for 3.`);
-    dealDamage(state, unit, 3, 'venom');
-    if (unit.hp === 0) return false;
-  }
-  if (unit.stunned) {
-    unit.stunned = false;
-    log(state, `${unit.name} is stunned and loses the activation.`);
-    addFloat(state, unit.x, unit.y, 'STUNNED', '#c9a7ff');
-    return false;
-  }
-  return true;
-}
-
-// Move along a reachable path; opposing overwatchers get one reaction shot.
-export function moveUnit(state, unit, dest) {
-  const reach = reachableTiles(state, unit);
-  const node = reach.get(`${dest.x},${dest.y}`);
-  if (!node || (dest.x === unit.x && dest.y === unit.y)) return false;
-  unit.x = dest.x;
-  unit.y = dest.y;
-  unit.ap -= 1;
-  log(state, `${unit.name} moves to ${terrainAt(state, dest.x, dest.y).name.toLowerCase()}.`);
-  for (const watcher of living(state)) {
-    if (watcher.side === unit.side || !watcher.overwatch || unit.hp === 0) continue;
-    if (inRange(watcher, unit) && hasLineOfSight(state, watcher, unit)) {
-      watcher.overwatch = false;
-      log(state, `${watcher.name}'s overwatch fires!`);
-      resolveAttack(state, watcher, unit, { reaction: true });
-    }
-  }
-  return true;
-}
-
-export function canAttack(state, attacker, target) {
-  return attacker.hp > 0 && target.hp > 0 && attacker.side !== target.side
-    && inRange(attacker, target) && hasLineOfSight(state, attacker, target);
-}
-
-// One basic attack. opts: {reaction, free} — reaction/free attacks cost no AP.
-export function resolveAttack(state, attacker, target, opts = {}) {
-  if (!opts.reaction && !opts.free) attacker.ap -= 1;
-  const f = forecastShot(state, attacker, target);
-  const rollHit = roll(state) * 100;
-  if (rollHit >= f.hit) {
-    const why = f.notes.length ? ` (${f.notes.join('; ')})` : '';
-    log(state, `${attacker.name} misses ${target.name} — ${f.hit}% shot${why}.`);
-    addFloat(state, target.x, target.y, 'MISS', '#cfd8dc');
-    return { hit: false, dmg: 0 };
-  }
-  const crit = roll(state) * 100 < f.crit;
-  const dmg = crit ? f.critDmg : f.dmg;
-  log(state, `${attacker.name} hits ${target.name} for ${dmg}${crit ? ' — CRITICAL!' : ''}.`);
-  if (crit) state.shake = Math.max(state.shake, 0.18);
-  dealDamage(state, target, dmg, attacker.name, attacker);
-  return { hit: true, dmg, crit };
-}
-
-function shove(state, unit, fromX, fromY, tiles, shover = null) {
-  let { x, y } = unit;
-  const dx = Math.sign(unit.x - fromX);
-  const dy = Math.sign(unit.y - fromY);
-  if (dx === 0 && dy === 0) return;
-  // Shove along the dominant axis.
-  const stepX = Math.abs(unit.x - fromX) >= Math.abs(unit.y - fromY) ? dx : 0;
-  const stepY = stepX === 0 ? dy : 0;
-  for (let i = 0; i < tiles; i += 1) {
-    const nx = x + stepX;
-    const ny = y + stepY;
-    const blocked = nx < 0 || ny < 0 || nx >= 12 || ny >= 9
-      || !terrainAt(state, nx, ny).passable || unitAt(state, nx, ny);
-    if (blocked) {
-      log(state, `${unit.name} slams into an obstacle (+3 dmg).`);
-      dealDamage(state, unit, 3, 'the shove', shover);
-      break;
-    }
-    x = nx; y = ny;
-  }
-  unit.x = x; unit.y = y;
-}
-
-// Use an ability. Target may be a unit or null for self abilities.
-export function useAbility(state, unit, abilityId, target = null) {
-  const ability = ABILITIES[abilityId];
-  if (!ability || unit.ap < 1 || (unit.cooldowns[abilityId] ?? 0) > 0) return false;
-  if (ability.target !== 'self') {
-    if (!target || target.hp === 0) return false;
-    if (!inRange(unit, target, ability.range)) return false;
-    if (ability.target === 'enemy' && target.side === unit.side) return false;
-    if (ability.target === 'ally' && target.side !== unit.side) return false;
-    if (!hasLineOfSight(state, unit, target) && dist(unit, target) > 1) return false;
-  }
-  unit.ap -= 1;
-  unit.cooldowns[abilityId] = ability.cooldown + 1; // ticks down at own activation start
-  log(state, `${unit.name} uses ${ability.name}.`);
-  switch (abilityId) {
-    case 'shieldBash': {
-      dealDamage(state, target, Math.max(1, 5 - target.armour), unit.name, unit);
-      if (target.hp > 0) {
-        shove(state, target, unit.x, unit.y, 1, unit);
-        if (target.hp > 0 && roll(state) < 0.55) {
-          target.stunned = true;
-          addFloat(state, target.x, target.y, 'STUNNED', '#c9a7ff');
-        }
-      }
-      break;
-    }
-    case 'guard':
-      unit.shield += 6;
-      unit.overwatch = true;
-      addFloat(state, unit.x, unit.y, 'GUARDING', '#9fd8e8');
-      break;
-    case 'volley': {
-      const victims = living(state, target.side).filter((u) => dist(u, target) <= 1);
-      for (const v of victims) dealDamage(state, v, Math.max(1, 6 - v.armour), unit.name, unit);
-      state.shake = Math.max(state.shake, 0.12);
-      break;
-    }
-    case 'mark':
-    case 'hex':
-      target.marked = 2;
-      addFloat(state, target.x, target.y, 'MARKED', '#ffb347');
-      break;
-    case 'chain': {
-      dealDamage(state, target, Math.max(1, 7 - target.armour), unit.name, unit);
-      const struck = new Set([target.id]);
-      let from = target;
-      for (const dmg of [5, 3]) {
-        const next = living(state, target.side)
-          .filter((u) => !struck.has(u.id) && dist(u, from) <= 2)
-          .sort((a, b) => dist(a, from) - dist(b, from))[0];
-        if (!next) break;
-        struck.add(next.id);
-        log(state, `Lightning arcs to ${next.name}.`);
-        dealDamage(state, next, Math.max(1, dmg - next.armour), unit.name, unit);
-        from = next;
-      }
-      state.shake = Math.max(state.shake, 0.15);
-      break;
-    }
-    case 'gale':
-      dealDamage(state, target, Math.max(1, 3 - target.armour), unit.name, unit);
-      if (target.hp > 0) shove(state, target, unit.x, unit.y, 2, unit);
-      break;
-    case 'mend':
-      healUnit(state, target, 13);
-      break;
-    case 'ward':
-      target.venom = 0;
-      target.stunned = false;
-      target.shield += 8;
-      addFloat(state, target.x, target.y, 'WARD +8', '#9fd8e8');
-      break;
-    case 'dash':
-      unit.ap += 1; // net: the dash itself was free, this buys the extra move
-      addFloat(state, unit.x, unit.y, 'DASH', '#ffe082');
-      break;
-    case 'venom':
-      dealDamage(state, target, Math.max(1, 4 - target.armour), unit.name, unit);
-      if (target.hp > 0) {
-        target.venom = 2;
-        addFloat(state, target.x, target.y, 'VENOM', '#b2ff59');
-      }
-      break;
-    case 'rally':
-      for (const ally of living(state, unit.side)) {
-        ally.dmgBonus += 2;
-        ally.shield += 4;
-      }
-      addFloat(state, unit.x, unit.y, 'RALLY!', '#ffb347');
-      break;
-    default:
-      return false;
-  }
-  return true;
-}
-
-// Advance to the next living unit in initiative order; new round when exhausted.
-export function endActivation(state) {
-  const current = activeUnit(state);
-  if (current) { current.done = true; current.ap = 0; }
-  do {
-    state.turnIndex += 1;
-    if (state.turnIndex >= state.order.length) {
+function beginActivation(state) {
+  // Skip the dead; wrap into a new round when the queue is exhausted.
+  for (let guard = 0; guard < 200; guard += 1) {
+    if (state.phase !== "battle") return;
+    if (state.queuePos >= state.queue.length) {
       state.round += 1;
-      beginRound(state);
-      log(state, `— Round ${state.round} —`);
-      break;
+      state.stats.rounds = Math.max(state.stats.rounds, state.round);
+      buildQueue(state);
+      log(state, `— Round ${state.round} —`, "round");
     }
-  } while (!activeUnit(state));
-  return activeUnit(state);
-}
+    const unit = unitById(state, state.queue[state.queuePos]);
+    if (!unit || !unit.alive) { state.queuePos += 1; continue; }
 
-export function checkEnd(state) {
-  if (state.phase === 'won' || state.phase === 'lost') return state.phase;
-  const players = living(state, 'player');
-  const enemies = living(state, 'enemy').filter((u) => u.cls !== 'crystal');
-  const crystals = living(state, 'enemy').filter((u) => u.cls === 'crystal');
-  if (players.length === 0) {
-    state.phase = 'lost';
-    log(state, 'The covenant has fallen. The salt road belongs to the raiders.');
-    return 'lost';
-  }
-  const win = state.mission.win;
-  const won = (win === 'rout' && enemies.length === 0)
-    || (win === 'captain' && !enemies.some((u) => u.cls === 'captain'))
-    || (win === 'crystals' && crystals.length === 0 && enemies.length === 0);
-  if (won) {
-    state.phase = 'won';
-    log(state, 'Victory! The covenant holds the road.');
-    // Carry squad HP forward, healing half of what is missing.
-    state.campaign.squadHp = {};
-    for (const u of state.units.filter((s) => s.side === 'player')) {
-      const healed = u.hp === 0 ? Math.ceil(u.maxHp * 0.4)
-        : u.hp + Math.ceil((u.maxHp - u.hp) / 2);
-      state.campaign.squadHp[u.cls] = healed;
+    state.activeId = unit.id;
+    state.ap = 2;
+    state.momentumUsed = false;
+    if (unit.cooldown > 0) unit.cooldown -= 1;
+
+    if (unit.status.poison > 0) {
+      unit.status.poison -= 1;
+      applyDamage(state, unit, 3, "Poison", null, { ignoreShield: true });
+      log(state, `${unit.name} suffers 3 poison damage.`, "status");
+      if (!unit.alive) { state.queuePos += 1; continue; }
     }
-    return 'won';
+    if (unit.status.stun > 0) {
+      unit.status.stun -= 1;
+      log(state, `${unit.name} is stunned and loses the activation.`, "status");
+      state.queuePos += 1;
+      continue;
+    }
+    if (unit.status.mark > 0) unit.status.mark -= 1;
+    if (unit.status.taunt > 0) unit.status.taunt -= 1;
+    return;
   }
-  return null;
 }
 
-export function objectiveProgress(state) {
-  const enemies = living(state, 'enemy').filter((u) => u.cls !== 'crystal');
-  const crystals = living(state, 'enemy').filter((u) => u.cls === 'crystal');
-  if (state.mission.win === 'captain') {
-    const cap = state.units.find((u) => u.cls === 'captain');
-    return `Captain Vess: ${Math.max(0, cap.hp)}/${cap.maxHp} HP · crew left ${enemies.length - (cap.hp > 0 ? 1 : 0)}`;
-  }
-  if (state.mission.win === 'crystals') {
-    return `Ward crystals standing: ${crystals.length}/2 · raiders left ${enemies.length}`;
-  }
-  return `Raiders left: ${enemies.length} · squad standing ${living(state, 'player').length}/5`;
+export function endActivation(state) {
+  if (state.phase !== "battle") return;
+  state.queuePos += 1;
+  state.fx = [];
+  beginActivation(state);
 }
 
-// 0..1 progress toward the mission objective, for the header progress bar.
-export function objectiveFraction(state) {
-  const totalEnemies = state.units.filter((u) => u.side === 'enemy' && u.cls !== 'crystal').length;
-  const enemies = living(state, 'enemy').filter((u) => u.cls !== 'crystal');
-  if (state.mission.win === 'captain') {
-    const cap = state.units.find((u) => u.cls === 'captain');
-    return Math.min(1, Math.max(0, 1 - Math.max(0, cap.hp) / cap.maxHp));
+export function legalMoves(state, unit) {
+  if (!unit || !unit.alive || state.ap < 1) return new Map();
+  return reachableTiles(state.map, state.units, unit, unit.move);
+}
+
+export function legalTargets(state, unit) {
+  return state.units.filter((u) => canTarget(state.map, unit, u));
+}
+
+export function performMove(state, unit, x, y) {
+  if (state.phase !== "battle" || unit.id !== state.activeId || state.ap < 1) return false;
+  const reach = legalMoves(state, unit);
+  if (!reach.has(`${x},${y}`)) return false;
+  unit.x = x; unit.y = y;
+  state.ap -= 1;
+  const t = terrainAt(state.map, x, y);
+  log(state, `${unit.name} moves to ${t.name.toLowerCase()} (${x + 1},${y + 1}).`);
+  maybeAutoEnd(state);
+  return true;
+}
+
+function applyDamage(state, target, amount, source, attacker, opts = {}) {
+  let remaining = amount;
+  if (!opts.ignoreShield && target.shield > 0) {
+    const absorbed = Math.min(target.shield, remaining);
+    target.shield -= absorbed;
+    remaining -= absorbed;
+    if (absorbed > 0) log(state, `${target.name}'s shield absorbs ${absorbed}.`, "status");
   }
-  if (state.mission.win === 'crystals') {
-    const crystals = living(state, 'enemy').filter((u) => u.cls === 'crystal');
-    const crystalPart = (2 - crystals.length) / 2;
-    const routPart = totalEnemies ? (totalEnemies - enemies.length) / totalEnemies : 1;
-    return Math.min(1, crystalPart * 0.6 + routPart * 0.4);
+  target.hp -= remaining;
+  if (target.hp <= 0 && target.alive) {
+    target.hp = 0;
+    target.alive = false;
+    log(state, `${target.name} falls to ${source}!`, "kill");
+    if (attacker && attacker.faction === "hero") state.stats.kills += 1;
+    grantMomentum(state, attacker);
+    checkObjective(state);
   }
-  return totalEnemies ? (totalEnemies - enemies.length) / totalEnemies : 1;
+  return remaining;
+}
+
+function grantMomentum(state, attacker) {
+  if (!attacker || attacker.id !== state.activeId) return;
+  if (state.momentumUsed || state.phase !== "battle") return;
+  state.momentumUsed = true;
+  state.ap += 1;
+  state.banner = { title: "MOMENTUM +1 AP", text: `${attacker.name}'s killing blow earns another action.` };
+  log(state, `Momentum! ${attacker.name} gains +1 AP for the killing blow.`, "momentum");
+}
+
+function resolveShot(state, attacker, defender, opts = {}) {
+  const fc = forecast(state.map, attacker, defender, opts);
+  const roll = Math.floor(state.rng() * 100) + 1;
+  const hit = roll <= fc.hit;
+  if (attacker.faction === "hero") {
+    state.stats.shots += 1;
+    if (hit) state.stats.hits += 1;
+  }
+  const label = opts.label || attacker.weapon;
+  if (hit) {
+    log(state, `${attacker.name} hits ${defender.name} with ${label} for ${fc.damage} (${fc.hit}% forecast, rolled ${roll}).`, "hit");
+    applyDamage(state, defender, fc.damage, label, attacker);
+    if (defender.alive && opts.onHit) opts.onHit(defender);
+  } else {
+    log(state, `${attacker.name} misses ${defender.name} with ${label} (${fc.hit}% forecast, rolled ${roll}) — ${missReason(fc)}.`, "miss");
+  }
+  state.fx = [{ type: "shot", from: [attacker.x, attacker.y], to: [defender.x, defender.y], hit }];
+  return { hit, fc, roll };
+}
+
+export function performAttack(state, attacker, defender) {
+  if (state.phase !== "battle" || attacker.id !== state.activeId || state.ap < 1) return null;
+  if (!canTarget(state.map, attacker, defender)) return null;
+
+  // Warlord slam: crowd him with 2+ adjacent heroes and everyone pays.
+  if (attacker.kind === "boss") {
+    const adjacentHeroes = state.units.filter(
+      (u) => u.alive && u.faction === "hero" && manhattan(u.x, u.y, attacker.x, attacker.y) === 1,
+    );
+    if (adjacentHeroes.length >= 2) {
+      state.ap -= 1;
+      log(state, `${attacker.name} slams the ground — every adjacent hero is struck!`, "hit");
+      state.fx = adjacentHeroes.map((h) => ({ type: "shot", from: [attacker.x, attacker.y], to: [h.x, h.y], hit: true }));
+      adjacentHeroes.forEach((h) => resolveShot(state, attacker, h, { label: "Ground Slam", damageScale: 0.8 }));
+      maybeAutoEnd(state);
+      return { slam: true };
+    }
+  }
+
+  state.ap -= 1;
+  const onHit = (target) => {
+    if (attacker.kind === "hexer") {
+      target.status.poison = Math.max(target.status.poison, 2);
+      log(state, `${target.name} is poisoned.`, "status");
+    }
+    if (attacker.kind === "brute" && state.rng() < 0.35) {
+      target.status.stun = Math.max(target.status.stun, 1);
+      log(state, `${target.name} is stunned by the blow!`, "status");
+    }
+  };
+  const result = resolveShot(state, attacker, defender, { onHit });
+  maybeAutoEnd(state);
+  return result;
+}
+
+export function abilityTargets(state, unit) {
+  if (!unit.ability || unit.cooldown > 0) return [];
+  const id = unit.ability.id;
+  if (id === "mend") {
+    return state.units.filter(
+      (u) => u.alive && u.faction === "hero" && manhattan(u.x, u.y, unit.x, unit.y) <= 3,
+    );
+  }
+  if (id === "cleave" || id === "bulwark") return [unit];
+  if (id === "piercing") return legalTargets(state, unit);
+  if (id === "chain") {
+    return state.units.filter(
+      (u) => u.alive && u.faction === "enemy"
+        && manhattan(u.x, u.y, unit.x, unit.y) <= 3
+        && hasLos(state.map, unit.x, unit.y, u.x, u.y),
+    );
+  }
+  return [];
+}
+
+export function performAbility(state, unit, target) {
+  if (state.phase !== "battle" || unit.id !== state.activeId || state.ap < 1) return false;
+  if (!unit.ability || unit.cooldown > 0) return false;
+  const id = unit.ability.id;
+  const valid = abilityTargets(state, unit);
+  if (target && !valid.includes(target)) return false;
+
+  state.ap -= 1;
+  unit.cooldown = unit.ability.cooldown + 1; // ticks down at activation start
+
+  if (id === "cleave") {
+    const foes = adjacentTiles(unit.x, unit.y)
+      .map(([x, y]) => unitAt(state.units, x, y))
+      .filter((u) => u && u.faction === "enemy");
+    if (!foes.length) { state.ap += 1; unit.cooldown = 0; return false; }
+    log(state, `${unit.name} cleaves ${foes.map((f) => f.name).join(", ")}!`, "hit");
+    foes.forEach((foe) => resolveShot(state, unit, foe, { label: "Cleave", damageScale: 0.75 }));
+  } else if (id === "mend") {
+    const ally = target || valid.sort((a, b) => a.hp / a.maxHp - b.hp / b.maxHp)[0];
+    const healed = Math.min(14, ally.maxHp - ally.hp);
+    ally.hp += healed;
+    ally.status.poison = 0;
+    ally.status.stun = 0;
+    state.stats.heals += healed;
+    log(state, `${unit.name} mends ${ally.name} for ${healed} and cleanses status.`, "heal");
+    state.fx = [{ type: "heal", from: [unit.x, unit.y], to: [ally.x, ally.y], hit: true }];
+  } else if (id === "piercing") {
+    const result = resolveShot(state, unit, target, {
+      label: "Piercing Shot", ignoreCover: true, hitBonus: 10, hitBonusName: "Piercing Shot",
+      onHit: (t) => { t.status.mark = Math.max(t.status.mark, 2); log(state, `${t.name} is marked.`, "status"); },
+    });
+    if (!result.hit) log(state, "The piercing arrow still whistles past.", "miss");
+  } else if (id === "chain") {
+    const first = resolveShot(state, unit, target, { label: "Chain Lightning", hitBonus: 5, hitBonusName: "Arc charge" });
+    const others = state.units.filter(
+      (u) => u.alive && u.faction === "enemy" && u.id !== target.id
+        && manhattan(u.x, u.y, target.x, target.y) <= 2,
+    ).sort((a, b) => manhattan(a.x, a.y, target.x, target.y) - manhattan(b.x, b.y, target.x, target.y));
+    if (first.hit && others.length) {
+      const arc = others[0];
+      log(state, `Lightning arcs from ${target.name} to ${arc.name}!`, "hit");
+      resolveShot(state, unit, arc, { label: "Chain arc", damageScale: 0.6, hitBonus: 20, hitBonusName: "Chain arc" });
+      state.fx.push({ type: "chain", from: [target.x, target.y], to: [arc.x, arc.y], hit: true });
+    }
+  } else if (id === "bulwark") {
+    unit.shield += 12;
+    unit.status.taunt = 2;
+    const allies = adjacentTiles(unit.x, unit.y)
+      .map(([x, y]) => unitAt(state.units, x, y))
+      .filter((u) => u && u.faction === "hero");
+    allies.forEach((a) => { a.shield += 8; });
+    log(state, `${unit.name} raises Bulwark: +12 shield, adjacent allies +8, enemies taunted.`, "status");
+    state.fx = [{ type: "shield", from: [unit.x, unit.y], to: [unit.x, unit.y], hit: true }];
+  }
+
+  maybeAutoEnd(state);
+  return true;
+}
+
+function maybeAutoEnd(state) {
+  if (state.phase === "battle" && state.ap <= 0) endActivation(state);
+}
+
+export function checkObjective(state) {
+  if (state.phase !== "battle") return;
+  const heroesAlive = state.units.some((u) => u.alive && u.faction === "hero");
+  if (!heroesAlive) {
+    state.phase = "defeat";
+    log(state, "The oath-band has fallen.", "kill");
+    return;
+  }
+  const enemies = state.units.filter((u) => u.faction === "enemy");
+  const type = state.mission.objectiveType;
+  let won = false;
+  if (type === "rout") won = enemies.every((u) => !u.alive);
+  if (type === "boss") won = enemies.filter((u) => u.kind === "boss").every((u) => !u.alive);
+  if (type === "crystals") {
+    const crystalsDown = enemies.filter((u) => u.kind === "crystal").every((u) => !u.alive);
+    won = crystalsDown && enemies.every((u) => !u.alive);
+    if (crystalsDown && !won) log(state, "Both crystals are shattered — rout the rest!", "momentum");
+  }
+  if (!won) return;
+  state.stats.missionsWon += 1;
+  log(state, `${state.mission.name} complete!`, "momentum");
+  if (state.missionIndex >= MISSIONS.length - 1) {
+    state.phase = "victory";
+  } else {
+    state.phase = "upgrade";
+  }
+}
+
+export function chooseUpgrade(state, upgradeId) {
+  if (state.phase !== "upgrade") return false;
+  const upgrade = UPGRADES.find((u) => u.id === upgradeId);
+  if (!upgrade) return false;
+  state.upgradesTaken.push(upgradeId);
+  state.heroes.forEach((hero) => {
+    if (upgradeId === "vigor") { hero.maxHp += 6; hero.hp = Math.min(hero.maxHp, hero.hp + 12); }
+    if (upgradeId === "edge") hero.damageBonus += 2;
+    if (upgradeId === "stride") hero.move += 1;
+    if (upgradeId === "focus") hero.accuracyBonus += 8;
+  });
+  log(state, `Oath upgrade chosen: ${upgrade.name}.`, "momentum");
+  startMission(state, state.missionIndex + 1);
+  return true;
+}
+
+export function summary(state) {
+  const heroes = state.units.filter((u) => u.faction === "hero");
+  const enemies = state.units.filter((u) => u.faction === "enemy");
+  return {
+    phase: state.phase,
+    mission: state.mission ? state.mission.name : null,
+    round: state.round,
+    heroesAlive: heroes.filter((u) => u.alive).length,
+    enemiesAlive: enemies.filter((u) => u.alive).length,
+    crystalsAlive: enemies.filter((u) => u.kind === "crystal" && u.alive).length,
+    stats: { ...state.stats },
+    upgradesTaken: [...state.upgradesTaken],
+  };
 }

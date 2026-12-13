@@ -1,102 +1,104 @@
-// Screenshot scenes (?shot=cover|brief|ability|victory). Each stages a real
-// battle state through the same rules objects the game uses — units moved,
-// damaged, marked and mid-activation — so the frame is the game itself.
-import { createCampaign, startMission } from './game.js';
+// Deterministic screenshot staging (?shot=cover|brief|ability|victory).
+// Each mode arranges a real battle state through the same engine the
+// player uses, so screenshots show genuine UI, forecasts and terrain.
 
-function place(state, name, x, y, hp) {
-  const unit = state.units.find((u) => u.name === name && u.hp > 0)
-    ?? state.units.filter((u) => u.name === name)[0];
-  if (!unit) return null;
-  unit.x = x; unit.y = y; unit.dx = x; unit.dy = y;
-  if (hp != null) unit.hp = hp;
-  return unit;
+import { startMission, log } from "./game.js";
+
+function setActive(state, unit, ap = 2) {
+  const pos = state.queue.indexOf(unit.id);
+  if (pos >= 0) state.queuePos = pos;
+  state.activeId = unit.id;
+  state.ap = ap;
+  state.momentumUsed = false;
 }
 
-function setActive(state, name) {
-  const unit = state.units.find((u) => u.name === name);
-  const idx = state.order.indexOf(unit.id);
-  if (idx >= 0) state.turnIndex = idx;
-  unit.ap = 2;
-  unit.done = false;
-  return unit;
+function hero(state, kind) {
+  return state.units.find((u) => u.faction === "hero" && u.kind === kind);
 }
 
-export function stageShot(name) {
-  const campaign = createCampaign(7);
-  if (name === 'ability') campaign.missionIndex = 1;
-  const state = startMission(campaign);
-  const ui = { ability: null, hover: null, inspect: null, help: false };
+function enemy(state, kind, nth = 0) {
+  return state.units.filter((u) => u.faction === "enemy" && u.kind === kind)[nth];
+}
 
-  if (name === 'brief') {
-    state.phase = 'brief';
-    return { state, ui };
-  }
-  state.phase = 'play';
-  state.round = name === 'ability' ? 3 : 2;
-
-  if (name === 'victory') {
-    state.phase = 'won';
-    state.kills = 5;
-    state.round = 6;
-    for (const e of state.units.filter((u) => u.side === 'enemy')) e.hp = 0;
-    place(state, 'Mara', 6, 4, 24);
-    place(state, 'Pell', 7, 3, 18);
-    place(state, 'Sister Wren', 5, 5, 21);
-    place(state, 'Tomas', 5, 3, 15);
-    place(state, 'Ilya', 4, 4, 18);
-    state.log.push('Victory! The covenant holds the road.');
-    return { state, ui };
+export function applyShot(state, mode) {
+  if (mode === "brief") {
+    state.phase = "brief";
+    return { overlay: "brief" };
   }
 
-  if (name === 'ability') {
-    // Mission 2: Ilya lines up Chain Lightning on Vess and her crew; the
-    // preview arcs and per-target damage show before she commits.
-    place(state, 'Pell', 5, 4, 16);
-    place(state, 'Sister Wren', 4, 6, 21);
-    place(state, 'Tomas', 4, 2, 14);
-    place(state, 'Ilya', 6, 4, 18);
-    place(state, 'Mara', 6, 5, 26);
-    place(state, 'Captain Vess', 8, 4, 24);
-    const brute = state.units.find((u) => u.cls === 'brute');
-    brute.x = 8; brute.y = 5; brute.dx = 8; brute.dy = 5; brute.hp = 29;
-    const raiders = state.units.filter((u) => u.cls === 'raider');
-    raiders[0].x = 8; raiders[0].y = 3; raiders[0].dx = 8; raiders[0].dy = 3;
-    raiders[1].x = 9; raiders[1].y = 5; raiders[1].dx = 9; raiders[1].dy = 5; raiders[1].hp = 12;
-    const captain = state.units.find((u) => u.cls === 'captain');
-    captain.marked = 2;
-    captain.shield = 4;
-    setActive(state, 'Ilya');
-    ui.ability = 'chain';
-    ui.hover = { x: 8, y: 4 };
-    state.log.push('Tomas marks Captain Vess.', 'Vess rallies her crew (+2 dmg, ward).',
-      'Ilya raises her staff — lightning will arc through the cluster.');
-    return { state, ui };
+  if (mode === "cover") {
+    // Archer on the hill shooting a raider standing in forest cover:
+    // the forecast names High ground +10 and Forest cover -25.
+    state.log.length = 0;
+    startMission(state, 0, { fullHeal: true });
+    const archer = hero(state, "archer");
+    const raider = enemy(state, "raider", 0);
+    archer.x = 1; archer.y = 3; // hill tile
+    raider.x = 2; raider.y = 1; // forest tile, distance 3 from the archer
+    const medic = hero(state, "medic");
+    medic.x = 0; medic.y = 4;
+    const knight = hero(state, "knight");
+    knight.x = 3; knight.y = 5;
+    setActive(state, archer);
+    state.banner = {
+      title: "FOREST COVER −25%",
+      text: "Tamsin shoots from high ground (+10%), but the raider's forest cover cuts the shot to 70%.",
+    };
+    log(state, "Forecast preview: cover and high ground are named before you commit.", "momentum");
+    return { overlay: null, cursor: { x: raider.x, y: raider.y }, forecastTargetId: raider.id, mode: "attack" };
   }
 
-  // Cover: mid-battle on the salt road, Tomas forecasting a killing shot at
-  // the marked crossbow, Mara guarding the bridge on overwatch.
-  place(state, 'Pell', 7, 4, 19);
-  place(state, 'Sister Wren', 3, 5, 24);
-  place(state, 'Tomas', 4, 4, 21);
-  place(state, 'Ilya', 4, 3, 16);
-  place(state, 'Mara', 7, 5, 31);
-  const mara = state.units.find((u) => u.name === 'Mara');
-  mara.shield = 6;
-  mara.overwatch = true;
-  const raiders = state.units.filter((u) => u.cls === 'raider');
-  raiders[0].x = 7; raiders[0].y = 3; raiders[0].dx = 7; raiders[0].dy = 3; raiders[0].hp = 13;
-  raiders[1].x = 8; raiders[1].y = 5; raiders[1].dx = 8; raiders[1].dy = 5; raiders[1].hp = 20;
-  raiders[1].venom = 1;
-  const crossbow = state.units.find((u) => u.cls === 'crossbow');
-  crossbow.x = 8; crossbow.y = 4; crossbow.dx = 8; crossbow.dy = 4; crossbow.hp = 10;
-  crossbow.marked = 2;
-  const brute = state.units.find((u) => u.cls === 'brute');
-  brute.x = 7; brute.y = 6; brute.dx = 7; brute.dy = 6; brute.hp = 30;
-  const hexer = state.units.find((u) => u.cls === 'hexer');
-  hexer.x = 9; hexer.y = 6; hexer.dx = 9; hexer.dy = 6;
-  setActive(state, 'Tomas');
-  ui.hover = { x: 8, y: 4 };
-  state.log.push('Pell stabs venom into a raider.', 'Mara guards the bridge (overwatch).',
-    'Tomas marks the Reef Crossbow.', 'Forecast ready: marked target, open ground — a hit kills.');
-  return { state, ui };
+  if (mode === "ability") {
+    // Mage mid chain-lightning: two raiders clustered, arc drawn,
+    // ability forecast open with the Arc charge modifier named.
+    state.log.length = 0;
+    startMission(state, 1, { fullHeal: true });
+    const mage = hero(state, "mage");
+    const raiderA = enemy(state, "raider", 0);
+    const raiderB = enemy(state, "raider", 1);
+    const boss = enemy(state, "boss");
+    mage.x = 4; mage.y = 4;
+    raiderA.x = 6; raiderA.y = 4;
+    raiderB.x = 7; raiderB.y = 5;
+    boss.x = 9; boss.y = 4;
+    raiderA.hp = 13;
+    raiderB.status.mark = 2;
+    const knight = hero(state, "knight");
+    knight.x = 4; knight.y = 6;
+    const tank = hero(state, "tank");
+    tank.x = 5; tank.y = 6;
+    tank.shield = 12;
+    tank.status.taunt = 2;
+    // Mid-round-2 staging: faster units have already acted and traded blows.
+    state.round = 2;
+    hero(state, "archer").hp = 22;
+    hero(state, "medic").hp = 24;
+    knight.hp = 30;
+    setActive(state, mage);
+    state.fx = [
+      { type: "chain", from: [mage.x, mage.y], to: [raiderA.x, raiderA.y], hit: true },
+      { type: "chain", from: [raiderA.x, raiderA.y], to: [raiderB.x, raiderB.y], hit: true },
+    ];
+    state.banner = {
+      title: "CHAIN LIGHTNING",
+      text: "Ivo's bolt arcs from the first raider to the nearest enemy within 2 tiles for 60% damage.",
+    };
+    log(state, "Ivo channels Chain Lightning — the arc is forecast before it fires.", "momentum");
+    return { overlay: null, cursor: { x: raiderA.x, y: raiderA.y }, forecastTargetId: raiderA.id, mode: "ability" };
+  }
+
+  if (mode === "victory") {
+    state.log.length = 0;
+    startMission(state, 2, { fullHeal: true });
+    state.units.forEach((u) => {
+      if (u.faction === "enemy") { u.alive = false; u.hp = 0; }
+    });
+    state.stats = { shots: 41, hits: 33, kills: 19, heals: 28, rounds: 14, missionsWon: 3 };
+    state.upgradesTaken = ["edge", "vigor"];
+    state.phase = "victory";
+    log(state, "Both crystals shattered, the warband routed. The ford is free.", "momentum");
+    return { overlay: "victory" };
+  }
+
+  return { overlay: null };
 }
